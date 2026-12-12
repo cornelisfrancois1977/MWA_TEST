@@ -1,0 +1,85 @@
+
+name: MWA_TEST CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      organ:
+        description: "Organ (tissue property preset)"
+        type: choice
+        default: liver
+        options: [liver, kidney, lung, thyroid, breast]
+      needles:
+        description: "Number of needles (1 = single, 2 = two-needle planning + control)"
+        type: choice
+        default: "2"
+        options: ["1", "2"]
+      needle_gauge:
+        description: "Needle gauge (G) - sets antenna core radius"
+        type: choice
+        default: "14"
+        options: ["11", "12", "13", "14", "15", "16", "17"]
+      power_w:
+        description: "Antenna power (W) per needle, 1-150"
+        type: string
+        default: "20"
+      time_s:
+        description: "Ablation time (s), 10-1200 (rounded to 10 s stages)"
+        type: string
+        default: "120"
+      n_trials:
+        description: "Monte Carlo trials (use 40+ for real statistics)"
+        type: string
+        default: "4"
+      seed:
+        description: "Seed for the single-patient demo"
+        type: string
+        default: "29"
+
+env:
+  ORGAN: ${{ inputs.organ || 'liver' }}
+  NEEDLES: ${{ inputs.needles || '2' }}
+  GAUGE: ${{ inputs.needle_gauge || '14' }}
+  POWER: ${{ inputs.power_w || '20' }}
+  TIME_S: ${{ inputs.time_s || '120' }}
+  NTRIALS: ${{ inputs.n_trials || '4' }}
+  SEED: ${{ inputs.seed || '29' }}
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["3.11"]' || '["3.10","3.11","3.12"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Morphology / vital-structure analysis
+        run: python mwa_test.py analyze --seed "$SEED" --organ "$ORGAN" --gauge "$GAUGE" --power "$POWER" --time "$TIME_S" --needles "$NEEDLES"
+      - name: Single-trial demo
+        run: python mwa_test.py demo --seed "$SEED" --plots --out ci_out --organ "$ORGAN" --gauge "$GAUGE" --power "$POWER" --time "$TIME_S" --needles "$NEEDLES"
+      - name: Monte Carlo
+        run: |
+          python mwa_test.py montecarlo --n "$NTRIALS" --jobs 2 --out ci_out \
+            --organ "$ORGAN" --gauge "$GAUGE" --power "$POWER" --time "$TIME_S" --needles "$NEEDLES" | tee mc.txt
+          {
+            echo "### MWA_TEST results: ${ORGAN}, ${NEEDLES} needle(s), ${GAUGE}G, ${POWER} W, ${TIME_S} s, n=${NTRIALS}"
+            echo '```'
+            cat mc.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: mwa_test-results-py${{ matrix.python-version }}-${{ env.NEEDLES }}needle
+          path: |
+            ci_out/*.png
+            ci_out/*.json
