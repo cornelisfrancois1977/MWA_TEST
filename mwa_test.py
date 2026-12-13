@@ -1251,6 +1251,28 @@ def default_arms(needles):
     return ("fixed", "settings", "suggested_repositioning") if needles == 1 else ("fixed", "settings_n1frozen", "suggested_repositioning_n1frozen", "suggested_repositioning")
 
 
+def omnibus_table(res, arms):
+    """Global repeated-measures test across ALL arms on the same patients (Friedman).
+    Returns one row per endpoint. Complements the pairwise paired_table / Holm."""
+    rows = []
+    for key, label in ENDPOINTS:
+        cols = [np.array([r[1][a][key] for r in res]) for a in arms]
+        try:
+            stat, p = stats.friedmanchisquare(*cols)
+        except ValueError:            # e.g. an endpoint constant across arms
+            stat, p = float("nan"), 1.0
+        rows.append(dict(endpoint=label, stat=float(stat), p=float(p), k=len(arms)))
+    return rows
+
+
+def print_omnibus(rows, arms, n):
+    print(f"\nGlobal repeated-measures test across {len(arms)} arms "
+          f"(Friedman; n = {n}; arms = {', '.join(arms)})")
+    print(f"{'Endpoint':40s}{'chi2':>12s}{'df':>6s}{'p':>12s}")
+    for r in rows:
+        print(f"{r['endpoint']:40s}{r['stat']:12.3f}{r['k'] - 1:6d}{r['p']:12.2e}")
+
+
 def compare_arms(res, A, B):
     """Matched-pair table for arm B minus arm A."""
     return paired_table([r[1][A] for r in res], [r[1][B] for r in res])
@@ -1796,6 +1818,10 @@ def analyze_results(res, arms, pairs, a, meta, out):
         if (flag or meta.get("preset")) and ep[0] in m0 and ep not in ENDPOINTS: ENDPOINTS.append(ep)
     print_workflow(res, meta)
     print_arm_means(res, arms)
+    if len(arms) >= 3:                      # Friedman needs >= 3 related samples
+        omni = omnibus_table(res, arms)
+        print_omnibus(omni, arms, n)
+        with open(f"{out}/omnibus_friedman.json", "w") as f: json.dump(omni, f, indent=2, default=float)
     for A, B in pairs:
         rows = compare_arms(res, A, B)
         print_table(rows, n, names=(A, B), title=f"{B} vs {A}")
