@@ -1871,6 +1871,80 @@ def cmd_report(a):
     print(f"\nSaved to {a.out}/")
 
 
+RELIABILITY_THR = (0.5, 0.95)
+CASE_KEYS = ["tumour_cov", "target_cov", "dice", "healthy_dmg", "vessel_dmg", "max_nontarget_om", "tmax_healthy", "tmax_vessel",
+             "rf_energy_J", "shift_mm_total", "bary_offset_target_mm"]
+
+
+def cmd_armsummary(a):
+    """(1) mean (sd) of every endpoint for every arm -> arm_summary.csv;  (2) matched-pair paired-t / Wilcoxon / dz / Holm
+    for each comparison -> arm_significance.csv / .json.  Works on current and legacy montecarlo_trials.json files."""
+    res = load_trials(a.trials); avail = list(res[0][1]); n = len(res)
+    arms = [canon_arm(x) for x in a.arms.split(",")] if a.arms else avail
+    miss = [x for x in arms if x not in avail]
+    if miss: sys.exit(f"arms {miss} not in the file; available: {avail}")
+    pairs = parse_pairs(a.compare, arms) if a.compare else list(dict.fromkeys([(arms[0], b) for b in arms[1:]] + list(zip(arms, arms[1:]))))
+    os.makedirs(a.out, exist_ok=True)
+    col = lambda arm, k: np.array([r[1][arm][k] for r in res], float)
+    with open(f"{a.out}/arm_summary.csv", "w") as f:
+        f.write("endpoint," + ",".join(f"{x}_mean,{x}_sd" for x in arms) + "\n")
+        for k, lab in ENDPOINTS:
+            if k not in res[0][1][arms[0]]: continue
+            f.write(lab.replace(",", " ") + "," + ",".join(f"{col(x, k).mean():.4f},{col(x, k).std(ddof=1) if n > 1 else 0:.4f}" for x in arms) + "\n")
+        for thr in RELIABILITY_THR:
+            f.write(f"Tumour cov < {thr} (fraction)," + ",".join(f"{np.mean(col(x, 'tumour_cov') < thr):.3f}" for x in arms) + "\n")
+        f.write("Interlock shutdown (fraction)," + ",".join(f"{np.mean(col(x, 'shutdown')):.3f}" for x in arms) + "\n")
+    allrows = {}
+    with open(f"{a.out}/arm_significance.csv", "w") as f:
+        f.write("comparison,endpoint,mean_A,sd_A,mean_B,sd_B,diff,ci_lo,ci_hi,p_t,p_wilcoxon,cohens_dz,p_holm\n")
+        for A, B in pairs:
+            rows = compare_arms(res, A, B); allrows[f"{B}_vs_{A}"] = rows
+            for r in rows:
+                f.write(f"{B} vs {A},{r['endpoint'].replace(',', ' ')},{r['mean_a']:.4f},{r['sd_a']:.4f},{r['mean_b']:.4f},{r['sd_b']:.4f},"
+                        f"{r['diff']:+.4f},{r['ci_lo']:+.4f},{r['ci_hi']:+.4f},{r['p_t']:.3e},{r['p_wilcoxon']:.3e},"
+                        f"{r['cohens_dz']:.3f},{r['p_holm']:.3e}\n")
+    with open(f"{a.out}/arm_significance.json", "w") as f: json.dump(allrows, f, indent=2, default=float)
+    print(f"n = {n} matched patients; arms: {', '.join(arms)}\nWrote {a.out}/arm_summary.csv, arm_significance.csv, arm_significance.json")
+
+
+def _pareto_knee(pts):
+    """pts: (idx, coverage, injury).  Knee of the Pareto front (max normalised distance to the extreme-points line)."""
+    front = [p for p in pts if not any(q[1] >= p[1] and q[2] <= p[2] and (q[1] > p[1] or q[2] < p[2]) for q in pts)]
+    front.sort(key=lambda t: t[1]); (_, c0, j0), (_, c1, j1) = front[0], front[-1]
+    sc, sj = (c1 - c0) or 1e-9, (j1 - j0) or 1e-9
+    return max(front, key=lambda t: abs((t[1] - c0) / sc - (t[2] - j0) / sj))[0]
+
+
+def cmd_selectcase(a):
+    """Predefined (not eyeballed) selection of the representative figure case: among cases with tumour_cov >= threshold in the focus
+    arm take the lowest injury metric; if none qualifies, take the Pareto knee.  The same seed is then reported for every arm."""
+    res = load_trials(a.trials); focus = canon_arm(a.focus_arm)
+    res = [r for r in res if focus in r[1]]
+    if not res: sys.exit(f"no records contain arm '{focus}'")
+    pts = [(i, r[1][focus]["tumour_cov"], r[1][focus][a.injury]) for i, r in enumerate(res)]
+    elig = [p for p in pts if p[1] >= a.cov_threshold]
+    if elig: ci = min(elig, key=lambda t: t[2])[0]; rule = f"tumour_cov >= {a.cov_threshold:g}, then min {a.injury}"
+    else: ci = _pareto_knee(pts); rule = f"no case reached tumour_cov >= {a.cov_threshold:g}; Pareto knee (tumour_cov vs {a.injury})"
+    os.makedirs(a.out, exist_ok=True)
+    order = sorted(range(len(res)), key=lambda i: (-(pts[i][1] >= a.cov_threshold), pts[i][2] if pts[i][1] >= a.cov_threshold else -pts[i][1]))
+    fmt = lambda m, k: f"{m[k]:.4f}" if isinstance(m.get(k), (int, float)) else ""
+    with open(f"{a.out}/candidate_table.csv", "w") as f:
+        f.write(",".join(["seed", "eligible", "selected"] + CASE_KEYS) + "\n")
+        for i in order:
+            m = res[i][1][focus]
+            f.write(",".join([str(res[i][0]), str(int(pts[i][1] >= a.cov_threshold)), str(int(i == ci))] + [fmt(m, k) for k in CASE_KEYS]) + "\n")
+    arms = res[ci][1]
+    with open(f"{a.out}/selected_case_all_arms.csv", "w") as f:
+        f.write("metric," + ",".join(arms) + "\n")
+        for k in CASE_KEYS: f.write(k + "," + ",".join(fmt(arms[x], k) for x in arms) + "\n")
+    summ = dict(trials_file=a.trials, focus_arm=focus, selection_rule=rule, injury_metric=a.injury, cov_threshold=a.cov_threshold,
+                selected_seed=res[ci][0], n_cases=len(res), n_eligible=len(elig), selected_metrics_focus={k: arms[focus].get(k) for k in CASE_KEYS})
+    with open(f"{a.out}/selection_summary.json", "w") as f: json.dump(summ, f, indent=2, default=float)
+    print(f"Selected seed {res[ci][0]} ({rule}); eligible {len(elig)}/{len(res)}; tumour_cov={arms[focus]['tumour_cov']:.3f} "
+          f"{a.injury}={arms[focus][a.injury]:.4f}\nWrote {a.out}/candidate_table.csv, selected_case_all_arms.csv, selection_summary.json")
+
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -1892,4 +1966,12 @@ if __name__ == "__main__":
     r.add_argument("--stratify", nargs="?", const="vessel", default=None); r.add_argument("--margin", type=float, default=None)
     r.add_argument("--report-bary", dest="report_bary", action="store_true"); r.add_argument("--report-efficiency", dest="report_efficiency", action="store_true")
     r.add_argument("--out", default="mwa_test_report"); r.set_defaults(f=cmd_report)
+    s = sp.add_parser("armsummary", help="per-arm mean (sd) table + matched-pair significance table (CSV/JSON) from a montecarlo_trials.json")
+    s.add_argument("--trials", required=True); s.add_argument("--arms", default=None); s.add_argument("--compare", default=None)
+    s.add_argument("--out", default="arm_summary"); s.set_defaults(f=cmd_armsummary)
+    c = sp.add_parser("selectcase", help="criterion-based selection of the representative figure case from a montecarlo_trials.json")
+    c.add_argument("--trials", required=True); c.add_argument("--focus-arm", dest="focus_arm", default="suggested_repositioning_n1frozen")
+    c.add_argument("--cov-threshold", dest="cov_threshold", type=float, default=1.0)
+    c.add_argument("--injury", default="healthy_dmg", choices=["healthy_dmg", "vessel_dmg", "max_nontarget_om", "tmax_healthy", "tmax_vessel"])
+    c.add_argument("--out", default="figure_case"); c.set_defaults(f=cmd_selectcase)
     args = ap.parse_args(); args.f(args)
