@@ -1,0 +1,92 @@
+name: Parallel MWA Grayscale CT/CBCT Simulator
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      organ:
+        description: 'Target Organ (liver, kidney, lung, thyroid, breast)'
+        required: false
+        default: 'kidney'
+        type: choice
+        options: [liver, kidney, lung, thyroid, breast]
+      gauge:
+        description: 'Needle Gauge (11-17G)'
+        required: false
+        default: '15'
+        type: string
+      power_w:
+        description: 'Antenna Power [W]'
+        required: false
+        default: '30'
+        type: string
+      time_s:
+        description: 'Ablation Duration [s]'
+        required: false
+        default: '90'
+        type: string
+      needles:
+        description: 'Number of Needles (1 or 2)'
+        required: false
+        default: '1'
+        type: choice
+        options: ['1', '2']
+      arms:
+        description: 'Control Arms (e.g., fixed,settings,suggested_repositioning or configs)'
+        required: false
+        default: 'fixed,settings,suggested_repositioning'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mwa-parallel-pipeline
+  cancel-in-progress: false
+
+jobs:
+  mwa-parallel-run:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements_2d.txt
+
+      - name: Run Parallel MWA Grayscale Pipeline
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_MWA_INBOX_ID: ${{ secrets.GDRIVE_MWA_INBOX_ID }}
+          GDRIVE_MWA_TRAIN_IMG_ID: ${{ secrets.GDRIVE_MWA_TRAIN_IMG_ID }}
+          GDRIVE_MWA_TRAIN_MASK_ID: ${{ secrets.GDRIVE_MWA_TRAIN_MASK_ID }}
+          GDRIVE_MWA_PRED_ID: ${{ secrets.GDRIVE_MWA_PRED_ID }}
+          MWA_ORGAN: ${{ github.event.inputs.organ || 'kidney' }}
+          MWA_GAUGE: ${{ github.event.inputs.gauge || '15' }}
+          MWA_POWER: ${{ github.event.inputs.power_w || '30' }}
+          MWA_TIME: ${{ github.event.inputs.time_s || '90' }}
+          MWA_NEEDLES: ${{ github.event.inputs.needles || '1' }}
+          MWA_ARMS: ${{ github.event.inputs.arms || 'fixed,settings,suggested_repositioning' }}
+        run: |
+          python src/mwa_parallel.py
+
+      - name: Save MWA State & Models
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub MWA Parallel Bot"
+          git add models_mwa/ predictions_mwa/ data_mwa/
+          if ! git diff --quiet || ! git diff --staged --quiet; then
+            git commit -m "Parallel MWA simulation update [skip ci]"
+            git pull --rebase || true
+            git push
+          fi
