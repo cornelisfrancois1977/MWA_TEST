@@ -68,6 +68,7 @@ Usage
 """
 from __future__ import annotations
 import argparse, json, os, sys
+from collections import Counter
 from dataclasses import dataclass, field
 import numpy as np
 from scipy import ndimage as ndi
@@ -1178,7 +1179,7 @@ BARY_TARGET_ENDPOINT = ("bary_offset_target_mm", "Barycentre offset to ideal cen
 EFFICIENCY_ENDPOINT = ("target_cov_per_kJ", "Target coverage per kJ")   # opt-in (--report-efficiency / --arms configs)
 ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) coverage"), ("dice", "Target Dice"),
              ("healthy_dmg", "Mean healthy damage"), ("vessel_dmg", "Mean vessel damage"),
-             ("max_nontarget_om", "Max non-target Arrhenius dose"), ("rf_energy_J", "RF energy (J)")]
+             ("max_nontarget_om", "Max non-target Arrhenius dose"), ("rf_energy_J", "Microwave energy (J)")]
 
 
 def _mc_worker(args):
@@ -1334,7 +1335,7 @@ def print_arm_means(res, arms):
     print(f"{'Interlock shutdown (fraction)':40s}" + "".join(f"{np.mean([float(r[1][a]['shutdown']) for r in res]):>{W}.2f}" for a in arms))
 
 
-REACH_COSTS = [("rf_energy_J", "median RF energy (kJ)", 1e-3), ("healthy_dmg", "median healthy damage", 1.0),
+REACH_COSTS = [("rf_energy_J", "median microwave energy (kJ)", 1e-3), ("healthy_dmg", "median healthy damage", 1.0),
                ("vessel_dmg", "median vessel damage", 1.0), ("max_nontarget_om", "median max non-target dose", 1.0),
                ("tmax_vessel", "median vessel Tmax (degC)", 1.0)]
 
@@ -1372,7 +1373,7 @@ def print_parameter_changes(res, arms):
             try: v = np.array([fn(r[1][a]) for r in res], float); cells.append(f"{np.nanmean(v):.2f}")
             except (KeyError, TypeError, ZeroDivisionError): cells.append("-")
         print(f"  {label:44s}" + "".join(f"{c:>{W}s}" for c in cells))
-    row("effective power (RF energy / full-power budget)", lambda m: m["rf_energy_J"] / m["budget_J"])
+    row("effective power (delivered microwave energy / full-power budget)", lambda m: m["rf_energy_J"] / m["budget_J"])
     row("needle repositioning path (mm)", lambda m: m["shift_mm_total"])
     row("total angle change (deg)", lambda m: m["angle_change_deg_total"])
     row("needle #2 introduced at (s)", lambda m: m["n2_intro_s"])
@@ -1567,7 +1568,7 @@ def make_plots(pt, ranking, arms, outdir, ranking2=None, show_bary=False, stage_
             b = ablation_barycenter(arm["Om"])
             a_.plot(*ideal, "kd", ms=6); 
             if b is not None: a_.plot(*b, "w*", ms=13, mec="k", zorder=8)
-        lines = [f"margin {m['target_cov']:.0%} | tumour {m['tumour_cov']:.0%} | RF {m['rf_energy_J'] / 1000:.2f} kJ"]
+        lines = [f"margin {m['target_cov']:.0%} | tumour {m['tumour_cov']:.0%} | MW {m['rf_energy_J'] / 1000:.2f} kJ"]
         lines.append("reference arm" if nm == ref else
                      f"vs {textwrap.shorten(ref, 24)}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin, {(m['rf_energy_J'] - mr['rf_energy_J']) / 1000:+.2f} kJ")
         lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f} C")
@@ -1806,7 +1807,7 @@ def print_workflow(res, meta):
     print(" Step 3  Adjust the parameters for the location and the constraints: needle #1 placement (varied per simulation), a 2nd needle")
     print("         (introduced / repositioned), power and dwell; constraints = vessel, healthy tissue, non-target dose.")
     print(" Question: to reach a margin-coverage objective (e.g. >= 95 %), WHICH parameters must change and at WHAT COST")
-    print("           (RF energy, healthy damage, non-target dose, vessel temperature)?  -> tables [A], [A'], [B]; placement check -> [C]")
+    print("           (microwave energy, healthy damage, non-target dose, vessel temperature)?  -> tables [A], [A'], [B]; placement check -> [C]")
 
 
 def analyze_results(res, arms, pairs, a, meta, out):
@@ -1868,7 +1869,7 @@ def cmd_mc(a):
     print(f"Arms: {', '.join(arms)}")
     res = monte_carlo(a.n, a.jobs, cfg, needles=a.needles, arms=arms)
     os.makedirs(a.out, exist_ok=True)
-    meta = dict(preset=preset, needles=a.needles, arms=arms, n=a.n, lam_bary=cfg.lam_bary, n1_placement=cfg.n1_placement,
+    meta = dict(modality="MWA", energy_field="rf_energy_J = delivered applicator energy = sum(P_true * on-time); budget_J = full-power energy for the same time", preset=preset, needles=a.needles, arms=arms, n=a.n, lam_bary=cfg.lam_bary, n1_placement=cfg.n1_placement,
                 margin_mm=cfg.margin_mm, power_w=cfg.power_w, t_end_s=cfg.t_end_s, err_scale=cfg.err_scale, n2_intro_s=cfg.n2_intro_s,
                 min_needle_sep_mm=cfg.min_needle_sep_mm, control_power_levels=list(cfg.control_power_levels), allow_dwell=cfg.allow_dwell)
     with open(f"{a.out}/run_meta.json", "w") as f: json.dump(meta, f, indent=2, default=float)
@@ -1971,6 +1972,53 @@ def cmd_selectcase(a):
 
 
 
+def cmd_publication(a):
+    """One manuscript-ready export from a montecarlo_trials.json: pairwise table (mean, sd, median[IQR], diff, 95% CI, dz, Holm p, normality
+    flag), cohort characteristics (Table 1: tumour / margin size, vessel distance, needle configuration) and coverage by vessel proximity."""
+    res = load_trials(a.trials); n = len(res); avail = list(res[0][1])
+    base = canon_arm(a.baseline) if a.baseline else ("fixed" if "fixed" in avail else avail[0])
+    others = [x for x in avail if x != base and x in ([canon_arm(y) for y in a.arms.split(",")] if a.arms else avail)]
+    os.makedirs(a.out, exist_ok=True)
+    fp = lambda p: "<0.001" if p < 1e-3 else f"{p:.3f}"
+    q = lambda v: f"{np.median(v):.3f} [{np.percentile(v, 25):.3f}, {np.percentile(v, 75):.3f}]"
+    cols = ["comparison", "endpoint", "mean_ref", "sd_ref", "mean_arm", "sd_arm", "median_iqr_ref", "median_iqr_arm", "diff", "ci95", "cohens_dz",
+            "p_holm", "p_wilcoxon", "non_normal_diffs"]
+    with open(f"{a.out}/publication_results.csv", "w") as f:
+        f.write(",".join(cols) + "\n")
+        for B in others:
+            for r, (key, lab) in zip(compare_arms(res, base, B), ENDPOINTS):
+                d = np.array([x[1][B][key] - x[1][base][key] for x in res])
+                nn = len(d) >= 8 and d.std() > 0 and stats.shapiro(d).pvalue < 0.01      # flag: report Wilcoxon + median [IQR]
+                ra = np.array([x[1][base][key] for x in res]); rb = np.array([x[1][B][key] for x in res])
+                f.write(",".join([f"{B} vs {base}", lab.replace(",", " "), f"{r['mean_a']:.3f}", f"{r['sd_a']:.3f}", f"{r['mean_b']:.3f}", f"{r['sd_b']:.3f}",
+                                  q(ra).replace(",", ";"), q(rb).replace(",", ";"), f"{r['diff']:+.3f}", f"[{r['ci_lo']:.3f}; {r['ci_hi']:.3f}]",
+                                  f"{r['cohens_dz']:.2f}", fp(r["p_holm"]), f"{r['p_wilcoxon']:.2e}", str(bool(nn))]) + "\n")
+    info = [r[2] for r in res]
+    if info and info[0]:
+        cohort = dict(n=n, pixel_mm=DX_MM)
+        for k in ("tumour_area_mm2", "target_full_px", "target_eval_px", "target_shift_mm", "min_tumour_vessel_mm"):
+            v = np.array([i[k] for i in info], float)
+            cohort[k + ("_as_mm2" if k.endswith("_px") else "")] = dict(mean=v.mean() * (DX_MM ** 2 if k.endswith("_px") else 1), sd=v.std(ddof=1) * (DX_MM ** 2 if k.endswith("_px") else 1),
+                                                                   median=float(np.median(v)) * (DX_MM ** 2 if k.endswith("_px") else 1), min=float(v.min()), max=float(v.max()))
+        ring = np.array([i["target_full_px"] - i["tumour_area_px"] for i in info], float) * DX_MM ** 2
+        cohort["margin_ring_area_mm2"] = dict(mean=ring.mean(), sd=ring.std(ddof=1), median=float(np.median(ring)), min=float(ring.min()), max=float(ring.max()))
+        cohort["margin_mm_nominal"] = a.margin if a.margin is not None else 5.0
+        cohort["n1_configuration_counts"] = dict(Counter(i.get("n1_name", "") for i in info))
+        with open(f"{a.out}/cohort_characteristics.json", "w") as f: json.dump(cohort, f, indent=2, default=float)
+        v = np.array([i["min_tumour_vessel_mm"] for i in info], float); edges = [0, 1.5, 3, np.inf]; names = ["<=1.5 mm", "1.5-3 mm", ">3 mm"]
+        with open(f"{a.out}/coverage_by_vessel_proximity.csv", "w") as f:
+            f.write("stratum,n," + ",".join(f"{x}_tumour_cov_mean,{x}_tumour_cov_sd" for x in avail) + "\n")
+            for lo, hi, nm in zip(edges[:-1], edges[1:], names):
+                idx = [j for j in range(n) if lo < v[j] <= hi] if lo == 0 else [j for j in range(n) if lo < v[j] <= hi]
+                if not idx: continue
+                cells = []
+                for x in avail:
+                    c = np.array([res[j][1][x]["tumour_cov"] for j in idx]); cells += [f"{c.mean():.3f}", f"{c.std(ddof=1) if len(c) > 1 else 0:.3f}"]
+                f.write(f"{nm},{len(idx)}," + ",".join(cells) + "\n")
+    print(f"n = {n} matched patients; reference arm = {base}\nWrote publication_results.csv, cohort_characteristics.json, coverage_by_vessel_proximity.csv in {a.out}/")
+
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -2000,4 +2048,7 @@ if __name__ == "__main__":
     c.add_argument("--cov-threshold", dest="cov_threshold", type=float, default=1.0)
     c.add_argument("--injury", default="healthy_dmg", choices=["healthy_dmg", "vessel_dmg", "max_nontarget_om", "tmax_healthy", "tmax_vessel"])
     c.add_argument("--out", default="figure_case"); c.set_defaults(f=cmd_selectcase)
+    pb = sp.add_parser("publication", help="manuscript-ready tables (pairwise results, cohort characteristics, vessel strata) from a montecarlo_trials.json")
+    pb.add_argument("--trials", required=True); pb.add_argument("--arms", default=None); pb.add_argument("--baseline", default=None)
+    pb.add_argument("--margin", type=float, default=None); pb.add_argument("--out", default="publication"); pb.set_defaults(f=cmd_publication)
     args = ap.parse_args(); args.f(args)
