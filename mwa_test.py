@@ -48,7 +48,10 @@ Pipeline implemented
        1 single_fixed   one needle, fixed          3 n2_adaptive   needle 1 fixed + needle 2 introduced adaptively
        2 fixed          two needles, both fixed    4 steer         both needles repositionable
      Default comparisons: 1:2 (gain of a 2nd needle), 2:3 (gain of introducing it adaptively),
-     3:4 (value of full flexibility).  The barycentre offset is reported for this preset.
+     3:4 (value of full flexibility).  The barycentre offset and coverage per kJ are reported for this preset.
+     Optional extras (montecarlo): --ni A:B [--ni-margin 0.05]  one-sided paired NON-INFERIORITY test of A vs B
+     (tumour coverage, target coverage, Dice; margin to be pre-specified), --stratify  near / far-from-vessel
+     strata (median split of the minimum tumour-vessel distance), --report-efficiency  target coverage per kJ.
      Safety gate and hard interlock apply identically in every arm.
 
 !! RESEARCH SOFTWARE - synthetic 2-D physics, NOT validated, NOT for clinical use. !!
@@ -1096,6 +1099,7 @@ def run_trial(seed, cfg=None, record=False):
 # ----------------------------------------------------------------------------
 # Barycentre offset is still computed (metrics['bary_offset_mm']) but is NOT a reported endpoint.
 BARY_ENDPOINT = ("bary_offset_mm", "Ablation-barycentre offset (mm)")   # opt-in (--report-bary / --arms configs)
+EFFICIENCY_ENDPOINT = ("target_cov_per_kJ", "Target coverage per kJ")   # opt-in (--report-efficiency / --arms configs)
 ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) coverage"), ("dice", "Target Dice"),
              ("healthy_dmg", "Mean healthy damage"), ("vessel_dmg", "Mean vessel damage"),
              ("max_nontarget_om", "Max non-target Arrhenius dose"), ("rf_energy_J", "RF energy (J)")]
@@ -1106,7 +1110,12 @@ def _mc_worker(args):
     o = run_trial_arms(seed, cfg, arms, needles)
     rg = o["pt"].rg
     info = dict(min_tumour_vessel_mm=float(rg.dist_vessel[rg.tumour].min()), tumour_area_px=int(rg.tumour.sum()))
-    return seed, {a: o["results"][a]["metrics"] for a in arms}, info
+    mets = {}
+    for a in arms:
+        m = dict(o["results"][a]["metrics"])
+        m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)   # efficiency: coverage per kJ delivered
+        mets[a] = m
+    return seed, mets, info
 
 
 def holm(p):
@@ -1152,6 +1161,53 @@ def default_arms(needles):
 def compare_arms(res, A, B):
     """Matched-pair table for arm B minus arm A."""
     return paired_table([r[1][A] for r in res], [r[1][B] for r in res])
+
+
+NI_ENDPOINTS = (("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) coverage"), ("dice", "Target Dice"))
+
+
+def noninferiority(res, A, B, margin):
+    """One-sided paired non-inferiority of arm A versus arm B (higher = better endpoints).
+    H0: mean(A - B) <= -margin.  A is declared non-inferior when the one-sided 95 % lower bound of
+    mean(A - B) lies above -margin (equivalently p < 0.05).  The margin must be pre-specified;
+    no multiplicity correction is applied across the three co-primary endpoints."""
+    rows = []
+    for key, label in NI_ENDPOINTS:
+        d = np.array([r[1][A][key] - r[1][B][key] for r in res]); n = len(d)
+        se = d.std(ddof=1) / np.sqrt(n) + 1e-12
+        lo = d.mean() - stats.t.ppf(0.95, n - 1) * se
+        p = float(1 - stats.t.cdf((d.mean() + margin) / se, n - 1))
+        rows.append(dict(endpoint=label, mean_diff=float(d.mean()), lower95_one_sided=float(lo), margin=margin,
+                         p_noninferiority=p, noninferior=bool(lo > -margin)))
+    return rows
+
+
+def print_noninferiority(rows, A, B, n):
+    print(f"\nNon-inferiority of {A} vs {B} (n = {n}; margin = {rows[0]['margin']:g}; H0: mean({A} - {B}) <= -margin)")
+    print(f"{'Endpoint':32s}{'mean diff':>12s}{'1-sided 95% LB':>18s}{'p':>10s}{'non-inferior':>15s}")
+    for r in rows:
+        print(f"{r['endpoint']:32s}{r['mean_diff']:+12.3f}{r['lower95_one_sided']:+18.3f}{r['p_noninferiority']:10.3f}{str(r['noninferior']):>15s}")
+
+
+def print_stratified(res, arms, pairs):
+    """Arm means and paired differences in two strata: tumours near / far from the vessel
+    (median split of the minimum tumour-vessel distance)."""
+    dist = np.array([r[2]["min_tumour_vessel_mm"] for r in res]); med = float(np.median(dist))
+    keys = [("target_cov", "Target coverage"), ("healthy_dmg", "Healthy damage"), ("vessel_dmg", "Vessel damage"),
+            ("max_nontarget_om", "Max non-target dose")]
+    for name, mask in ((f"NEAR vessel (distance <= {med:g} mm)", dist <= med), (f"FAR from vessel (distance > {med:g} mm)", dist > med)):
+        sub = [r for r, m in zip(res, mask) if m]
+        print(f"\nStratum: {name}, n = {len(sub)}")
+        if len(sub) < 3:
+            print("  too few patients for statistics"); continue
+        print(f"{'':32s}" + "".join(f"{a:>20s}" for a in arms))
+        for key, label in keys:
+            cells = [f"{np.mean([r[1][a][key] for r in sub]):10.3f}({np.std([r[1][a][key] for r in sub], ddof=1):.3f})" for a in arms]
+            print(f"{label:32s}" + "".join(f"{c:>20s}" for c in cells))
+        for A, B in pairs:
+            d = np.array([r[1][B]["target_cov"] - r[1][A]["target_cov"] for r in sub])
+            pv = stats.ttest_rel([r[1][B]["target_cov"] for r in sub], [r[1][A]["target_cov"] for r in sub]).pvalue
+            print(f"  target coverage, {B} - {A}: {d.mean():+.3f} (paired t p = {pv:.3g})")
 
 
 def print_table(rows, n, names=("A", "B"), title=None):
@@ -1405,6 +1461,8 @@ def cmd_mc(a):
     if preset: a.needles = 2
     cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles); pairs = parse_pairs(a.compare, arms)
     if (a.report_bary or preset) and BARY_ENDPOINT not in ENDPOINTS: ENDPOINTS.append(BARY_ENDPOINT)
+    if (a.report_efficiency or preset) and EFFICIENCY_ENDPOINT not in ENDPOINTS: ENDPOINTS.append(EFFICIENCY_ENDPOINT)
+    ni_pairs = parse_pairs(a.ni, arms) if a.ni else []
     print(f"Arms: {', '.join(arms)}")
     res = monte_carlo(a.n, a.jobs, cfg, needles=a.needles, arms=arms)
     os.makedirs(a.out, exist_ok=True)
@@ -1413,6 +1471,12 @@ def cmd_mc(a):
         rows = compare_arms(res, A, B)
         print_table(rows, a.n, names=(A, B), title=f"{B} vs {A}")
         with open(f"{a.out}/montecarlo_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
+    for A, B in ni_pairs:
+        rows = noninferiority(res, A, B, a.ni_margin)
+        print_noninferiority(rows, A, B, a.n)
+        with open(f"{a.out}/noninferiority_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
+    if a.stratify:
+        print_stratified(res, arms, pairs)
     with open(f"{a.out}/montecarlo_trials.json", "w") as f:
         json.dump([dict(seed=s_, patient=info, **{"arm_" + k: v for k, v in mm.items()}) for s_, mm, info in res],
                   f, indent=1, default=float)
@@ -1424,6 +1488,10 @@ if __name__ == "__main__":
     sp = ap.add_subparsers(dest="cmd", required=True)
     d = sp.add_parser("demo"); d.add_argument("--seed", type=int, default=29); d.add_argument("--plots", action="store_true"); d.add_argument("--out", default="mwa_test_out"); add_common(d); d.set_defaults(f=cmd_demo)
     m = sp.add_parser("montecarlo"); m.add_argument("--n", type=int, default=40); m.add_argument("--jobs", type=int, default=1); m.add_argument("--out", default="mwa_test_out")
+    m.add_argument("--ni", default=None, help="non-inferiority tests 'A:B' (is A non-inferior to B), comma-separated, e.g. n2_adaptive:steer")
+    m.add_argument("--ni-margin", dest="ni_margin", type=float, default=0.05, help="non-inferiority margin on coverage / Dice (absolute; default 0.05)")
+    m.add_argument("--stratify", action="store_true", help="also report near / far-from-vessel strata")
+    m.add_argument("--report-efficiency", dest="report_efficiency", action="store_true", help="include target coverage per kJ among the endpoints (automatic with --arms configs)")
     m.add_argument("--compare", default=None, help="matched-pair comparisons, e.g. settings:steer,fixed:settings (default: every arm vs the first, plus settings:steer)"); add_common(m); m.set_defaults(f=cmd_mc)
     n = sp.add_parser("analyze"); n.add_argument("--seed", type=int, default=1); add_common(n); n.set_defaults(f=cmd_analyze)
     args = ap.parse_args(); args.f(args)
