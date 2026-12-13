@@ -38,6 +38,17 @@ Pipeline implemented
                           needle #2 fully steerable ("add a 2nd needle without moving the 1st")
      In a 2-needle trial, single_fixed / single_settings / single_steer run the same
      arms on needle #1 alone (matched single-needle reference).
+       n2_adaptive[@S]    (2 needles) needle #1 inserted and held fixed from t = 0; needle #2 is NOT
+                          present at first.  At t = S seconds (default --n2-intro, 30 s) the
+                          fused treatment-state map is read, the best position / angle for needle #2
+                          and the power fractions of both needles are chosen by virtual exploration
+                          from that state, needle #2 is inserted (with its own placement error) and
+                          both needles then stay fixed ("introduce a second needle adaptively").
+ 10. NEEDLE-CONFIGURATION EXPERIMENT (--arms configs, 2 needles, paired on the same seeds):
+       1 single_fixed   one needle, fixed          3 n2_adaptive   needle 1 fixed + needle 2 introduced adaptively
+       2 fixed          two needles, both fixed    4 steer         both needles repositionable
+     Default comparisons: 1:2 (gain of a 2nd needle), 2:3 (gain of introducing it adaptively),
+     3:4 (value of full flexibility).  The barycentre offset is reported for this preset.
      Safety gate and hard interlock apply identically in every arm.
 
 !! RESEARCH SOFTWARE - synthetic 2-D physics, NOT validated, NOT for clinical use. !!
@@ -124,6 +135,8 @@ class Config:
     duty_levels: tuple = (0.25, 0.5, 0.75, 1.0)  # dwell: fraction of each stage the needle is ON
     allow_dwell: bool = True           # let the controller choose a per-stage duty cycle
     freeze_n1_power: bool = True       # *_n1frozen arms: hold needle #1 at its planned power too
+    n2_intro_s: float = 30.0           # n2_adaptive: time at which needle #2 is introduced [s]
+    err_scale: float = 1.0             # multiplies every needle placement error (robustness to navigation error)
 
 
 G_VOL = None  # set in init_norm()
@@ -513,7 +526,7 @@ def plan_probe(pt: Patient, cfg: Config):
     top.sort(key=lambda d: -d["confirmed"])
     best = top[0]
     pt.xy_plan, pt.theta_plan = best["xy"].copy(), best["theta"]
-    pt.probe_start = best["xy"] + pt.err_vec
+    pt.probe_start = best["xy"] + cfg.err_scale * pt.err_vec
     return top, morph
 
 
@@ -566,13 +579,53 @@ def plan_two_probes(pt: Patient, cfg: Config):
     best = top[0]
     pt.xy_plan2, pt.theta_plan2 = best["xy"].copy(), best["theta"]
     pt.pf_plan = tuple(float(v) for v in best["pf"])
-    pt.probe_start2 = best["xy"] + pt.err_vec2
+    pt.probe_start2 = best["xy"] + cfg.err_scale * pt.err_vec2
     return top, morph
 
 
 # ----------------------------------------------------------------------------
 # Dual-tuning closed-loop controller
 # ----------------------------------------------------------------------------
+def plan_n2_online(pt: Patient, cfg: Config, MT, MOm, gain, est_p1, est_th1, n_rem):
+    """Introduce needle #2 from the OBSERVED state.  Starting from the fused treatment-state
+    estimate (MT, MOm) with needle #1 at its estimated pose, every admissible pose for needle #2 is
+    explored virtually for the remaining n_rem steps (coarse screen of the still-untreated target,
+    then exact forward simulation), and the power fractions of both needles are tuned jointly on
+    cfg.power_grid.  Same score as plan_two_probes (objective, energy, safety).
+    Returns dict(xy, theta, pf, id, name, score)."""
+    rg, nom = pt.rg, pt.nominal
+    cands, _morph = generate_candidates(pt, cfg)
+    cands = [c for c in cands if np.linalg.norm(c["xy"] - est_p1) >= cfg.min_needle_sep_mm]
+    if not cands:                                                    # degenerate: fall back to the offline plan
+        return dict(xy=pt.xy_plan2.copy(), theta=pt.theta_plan2, pf=tuple(pt.pf_plan), id="offline", name="OFFLINE", score=np.nan)
+    t_rem, P_eff, done = n_rem * DT, cfg.power_w * gain, MOm >= 1.0
+    sar1 = sar_field(nom.sigma, nom.rho, est_p1, est_th1, P_eff)
+    for cd in cands:                                                 # coarse screen on the still-untreated target
+        hit = (sar1 + sar_field(nom.sigma, nom.rho, cd["xy"], cd["theta"], P_eff)) * t_rem / nom.c >= cfg.coarse_dose_K
+        tot, new = hit | done, hit & ~done
+        cd["coarse"] = float(tot[rg.tumour].mean() + tot[rg.target_eval].mean()
+                             - new[rg.band].mean() - 2 * new[rg.vessel_ring].mean())
+    top = sorted(cands, key=lambda d: -d["coarse"])[:cfg.top_k_exact]
+    best = None
+    for cd in top:                                                   # exact confirmation + joint power tuning
+        for pf1 in cfg.power_grid:
+            for pf2 in cfg.power_grid:
+                if pf1 == 0 and pf2 == 0:
+                    continue
+                T, Om = advance_multi(MT, MOm, nom, [est_p1, cd["xy"]], [est_th1, cd["theta"]],
+                                      [cfg.power_w * pf1, cfg.power_w * pf2], n_rem, gain)
+                met = evaluate(Om, rg)
+                score = objective(met) - cfg.lam_energy * (pf1 + pf2) / 2
+                if cfg.lam_bary > 0:
+                    score -= cfg.lam_bary * bary_offset(Om, rg)
+                if T[rg.vessel_ring].max() > cfg.vessel_T_limit or met["max_nontarget_om"] > cfg.nontarget_om_limit:
+                    score -= 50.0
+                if best is None or score > best["score"]:
+                    best = dict(xy=cd["xy"].copy(), theta=cd["theta"], pf=(float(pf1), float(pf2)),
+                                id=cd["id"], name=cd["name"], score=float(score))
+    return best
+
+
 def fuse(Tm, Om_th, Te, Oe, est_probe, rg):
     """Confidence-weighted fusion of the thermal-sensing and MWA_TEST (EM-model) estimates."""
     ep = np.atleast_2d(est_probe)                                    # one or several needles
@@ -603,8 +656,9 @@ def _cost(T, Om, rg, cfg, e_frac):
 # Control arms
 # ----------------------------------------------------------------------------
 ARMS_1 = ("fixed", "settings", "steer")
-ARMS_2 = ("fixed", "settings", "settings_n1frozen", "steer_n1frozen", "steer")
-_ARM_OFFSET = dict(fixed=0, steer=1, settings=2, settings_n1frozen=3, steer_n1frozen=4)   # RNG stream offsets
+ARMS_2 = ("fixed", "settings", "settings_n1frozen", "steer_n1frozen", "steer", "n2_adaptive")
+_ARM_OFFSET = dict(fixed=0, steer=1, settings=2, settings_n1frozen=3, steer_n1frozen=4, n2_adaptive=5)   # RNG stream offsets
+CONFIG_ARMS = ("single_fixed", "fixed", "n2_adaptive", "steer")   # the four needle configurations (--arms configs)
 
 
 @dataclass
@@ -900,19 +954,27 @@ def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
 
 def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
     """Two-needle arm (same sensing / fusion / interlock logic as run_arm).
-    mode: fixed | settings | settings_n1frozen | steer_n1frozen | steer  (see module docstring).
-    'fixed' holds both needles at the insertion pose and at the PLANNED joint power fractions."""
+    mode: fixed | settings | settings_n1frozen | steer_n1frozen | steer | n2_adaptive[@seconds]
+    'fixed' holds both needles at the insertion pose and at the PLANNED joint power fractions.
+    'n2_adaptive' starts with needle #1 alone and introduces needle #2 at t = intro time from the
+    observed (fused) treatment state; both needles are then held fixed (see module docstring)."""
     mode = "steer" if mode == "adaptive" else mode
-    assert mode in ARMS_2, f"two-needle arms: {ARMS_2}"
+    base, _, intro_txt = mode.partition("@")
+    assert base in ARMS_2, f"two-needle arms: {ARMS_2}"
+    staged = base == "n2_adaptive"
     K = 2
-    ctl = controls_for(mode, cfg, K)
-    rng = np.random.default_rng(30_000 + pt.seed + _ARM_OFFSET[mode])
+    ctl = None if staged else controls_for(base, cfg, K)
+    intro_s = float(intro_txt) if intro_txt else cfg.n2_intro_s
+    k_intro = int(round(intro_s / cfg.stage_s))
+    rng = np.random.default_rng(30_000 + pt.seed + _ARM_OFFSET[base] + (int(round(intro_s)) if staged else 0))
     rg, plant, nom = pt.rg, pt.plant, pt.nominal
     n_stage, n_stages = int(cfg.stage_s / DT), int(cfg.t_end_s / cfg.stage_s)
-    probes = [pt.probe_start.copy(), pt.probe_start2.copy()]
-    theta_cmd = [pt.theta_plan, pt.theta_plan2]
+    active = [True, not staged]                                     # needle #2 absent until introduced
+    probes = [pt.probe_start.copy(), pt.probe_start2.copy() if not staged else np.full(2, np.nan)]
+    theta_cmd = [pt.theta_plan, pt.theta_plan2 if not staged else np.nan]
     bias, cals = [pt.aoa_bias, pt.aoa_bias2], [pt.cal, pt.cal2]
     pf_prev, duty_prev = list(pt.pf_plan), [1.0] * K
+    pf_stage, n2_plan = [1.0, 0.0], None                            # staged arm: power fractions currently in force
     T, Om = np.full((N, N), T_B), np.zeros((N, N))
     MT, MOm, gain = T.copy(), Om.copy(), 1.0
     energy, shutdown = 0.0, False
@@ -920,9 +982,23 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
     tmax = dict(vessel=T_B, healthy=T_B, domain=T_B)
     hist, traj = [], [[p.copy()] for p in probes]
     for k in range(n_stages):
-        shifts, dths, pfs, duties, Om_pred = [np.zeros(2) for _ in range(K)], [0.0] * K, list(pt.pf_plan), [1.0] * K, None
-        est_probes = [p + rng.normal(0, cfg.pos_sigma_mm, 2) for p in probes]
-        est_thetas = [theta_cmd[i] + bias[i] + rng.normal(0, cfg.theta_sigma_deg) for i in range(K)]
+        shifts, dths, duties, Om_pred = [np.zeros(2) for _ in range(K)], [0.0] * K, [1.0] * K, None
+        pfs = list(pf_stage) if staged else list(pt.pf_plan)
+        est_probes, est_thetas = [None] * K, [None] * K
+        for i in range(K):
+            if active[i]: est_probes[i] = probes[i] + rng.normal(0, cfg.pos_sigma_mm, 2)
+        for i in range(K):
+            if active[i]: est_thetas[i] = theta_cmd[i] + bias[i] + rng.normal(0, cfg.theta_sigma_deg)
+        if staged and not active[1] and k == k_intro and not shutdown:
+            # --- introduce needle #2 from the observed treatment state --------------------------
+            n2_plan = plan_n2_online(pt, cfg, MT, MOm, gain, est_probes[0], est_thetas[0], (n_stages - k) * n_stage)
+            n2_plan["stage"] = k
+            probes[1] = n2_plan["xy"] + cfg.err_scale * pt.err_vec2          # insertion with its own placement error
+            theta_cmd[1] = n2_plan["theta"]
+            active[1] = True
+            pf_stage = list(n2_plan["pf"]); pfs = list(pf_stage)
+            est_probes[1] = probes[1] + rng.normal(0, cfg.pos_sigma_mm, 2)
+            est_thetas[1] = theta_cmd[1] + bias[1] + rng.normal(0, cfg.theta_sigma_deg)
         if shutdown:
             pfs = [0.0] * K
         elif ctl is not None:
@@ -934,9 +1010,9 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
                 probes[i] = probes[i] + shifts[i] + rng.normal(0, cfg.exec_sigma_mm, 2)
         theta_cmd = [theta_cmd[i] + dths[i] for i in range(K)]
         theta_act = [theta_cmd[i] + bias[i] for i in range(K)]
-        est_probes = [probes[i] + rng.normal(0, cfg.pos_sigma_mm, 2) for i in range(K)]     # MWA_TEST sensing of the new poses
-        est_thetas = [theta_act[i] + rng.normal(0, cfg.theta_sigma_deg) for i in range(K)]
-        P_true = [cfg.power_w * cals[i] * pfs[i] for i in range(K)]
+        est_probes = [probes[i] + rng.normal(0, cfg.pos_sigma_mm, 2) if active[i] else None for i in range(K)]   # sensing of the new poses
+        est_thetas = [theta_act[i] + rng.normal(0, cfg.theta_sigma_deg) if active[i] else None for i in range(K)]
+        P_true = [cfg.power_w * cals[i] * pfs[i] if active[i] else 0.0 for i in range(K)]
         pats = stage_patterns(probes, theta_act, P_true, duties, n_stage)   # dwell: ON then OFF within the stage
         n_on = [int(round(d * n_stage)) for d in duties]
         dOm_th, Tm = np.zeros((N, N)), None
@@ -950,15 +1026,18 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
         energy += sum(P_true[i] * n_on[i] * DT for i in range(K))
         Om_th = MOm + dOm_th
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties),
-                   shifts=[s_.copy() for s_ in shifts], energy_J=energy)
-        if ctl is not None:
-            Te, Oe = advance_multi(MT, MOm, nom, est_probes, est_thetas, [cfg.power_w * v for v in pfs], n_stage, gain, duties, n_stage)
-            dmin = np.min([np.hypot(X - q[0], Y - q[1]) for q in est_probes], axis=0)
+                   shifts=[s_.copy() for s_ in shifts], energy_J=energy, active=list(active))
+        if ctl is not None or staged:                                # fused treatment-state estimate
+            idx = [i for i in range(K) if active[i]]
+            ep, eth = [est_probes[i] for i in idx], [est_thetas[i] for i in idx]
+            Te, Oe = advance_multi(MT, MOm, nom, ep, eth, [cfg.power_w * pfs[i] for i in idx], n_stage, gain,
+                                   [duties[i] for i in idx], n_stage)
+            dmin = np.min([np.hypot(X - q[0], Y - q[1]) for q in ep], axis=0)
             ann = (dmin > 3) & (dmin < 9) & ~rg.vessel
             dm, de = (Tm - MT)[ann].mean(), (Te - MT)[ann].mean()
             if de > 1.5:
                 gain = float(np.clip(gain * np.clip(dm / de, .5, 2.0) ** 0.5, 0.5, 2.0))
-            MT, MOm, c_th, c_em = fuse(Tm, Om_th, Te, Oe, est_probes, rg)
+            MT, MOm, c_th, c_em = fuse(Tm, Om_th, Te, Oe, ep, rg)
             dis = np.abs((1 - np.exp(-Om_th)) - (1 - np.exp(-Oe))) > 0.4
             rec.update(gain=gain, fused_tumour_cov=float((MOm[rg.tumour] >= 1).mean()),
                        fused_target_cov=float((MOm[rg.target_eval] >= 1).mean()),
@@ -979,7 +1058,10 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
                tmax_healthy=float(tmax["healthy"]), tmax_domain=float(tmax["domain"]),
                max_om_domain=float(Om.max()), shutdown=shutdown, bary_offset_mm=bary_offset(Om, rg))
     trajs = [np.array(t) for t in traj]
-    return dict(metrics=met, T=T, Om=Om, history=hist, trajectory=trajs[0], trajectories=trajs)
+    out = dict(metrics=met, T=T, Om=Om, history=hist, trajectory=trajs[0], trajectories=trajs)
+    if n2_plan is not None:
+        out["n2_plan"] = n2_plan
+    return out
 
 
 def valid_arms(needles):
@@ -1013,6 +1095,7 @@ def run_trial(seed, cfg=None, record=False):
 # Monte Carlo + statistics
 # ----------------------------------------------------------------------------
 # Barycentre offset is still computed (metrics['bary_offset_mm']) but is NOT a reported endpoint.
+BARY_ENDPOINT = ("bary_offset_mm", "Ablation-barycentre offset (mm)")   # opt-in (--report-bary / --arms configs)
 ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) coverage"), ("dice", "Target Dice"),
              ("healthy_dmg", "Mean healthy damage"), ("vessel_dmg", "Mean vessel damage"),
              ("max_nontarget_om", "Max non-target Arrhenius dose"), ("rf_energy_J", "RF energy (J)")]
@@ -1021,7 +1104,9 @@ ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) 
 def _mc_worker(args):
     seed, cfg, needles, arms = args
     o = run_trial_arms(seed, cfg, arms, needles)
-    return seed, {a: o["results"][a]["metrics"] for a in arms}
+    rg = o["pt"].rg
+    info = dict(min_tumour_vessel_mm=float(rg.dist_vessel[rg.tumour].min()), tumour_area_px=int(rg.tumour.sum()))
+    return seed, {a: o["results"][a]["metrics"] for a in arms}, info
 
 
 def holm(p):
@@ -1086,6 +1171,9 @@ def print_arm_means(res, arms):
         for a in arms:
             v = np.array([r[1][a][key] for r in res]); cells.append(f"{v.mean():10.3f}({v.std(ddof=1) if len(v) > 1 else 0:.3f})")
         print(f"{label:32s}" + "".join(f"{c:>20s}" for c in cells))
+    for thr in (0.5, 0.95):                                          # reliability: failure rates
+        print(f"{'Tumour cov < ' + str(thr) + ' (fraction)':32s}" +
+              "".join(f"{np.mean([r[1][a]['tumour_cov'] < thr for r in res]):>20.2f}" for a in arms))
     print(f"{'Interlock shutdown (fraction)':32s}" + "".join(f"{np.mean([float(r[1][a]['shutdown']) for r in res]):>20.2f}" for a in arms))
 
 
@@ -1123,8 +1211,13 @@ def make_plots(pt, ranking, arms, outdir, ranking2=None, show_bary=False):
         multi = "trajectories" in arm
         for j, tr in enumerate(arm.get("trajectories", [arm["trajectory"]])):
             col = "cm"[j]
-            a_.plot(tr[:, 0], tr[:, 1], col + ".-", ms=4); a_.plot(*tr[0], col + "s")
-        for pp in ([pt.xy_plan] + ([pt.xy_plan2] if multi else [])): a_.plot(*pp, "g+", ms=12)
+            a_.plot(tr[:, 0], tr[:, 1], col + ".-", ms=4)
+            ok_ = np.where(np.isfinite(tr[:, 0]))[0]                   # needle #2 may be inserted late (NaN before)
+            if ok_.size: a_.plot(*tr[ok_[0]], col + "s")
+        if "n2_plan" in arm:                                           # needle #2 chosen online from the observed state
+            a_.plot(*pt.xy_plan, "g+", ms=12); a_.plot(*arm["n2_plan"]["xy"], "gx", ms=11, mew=2)
+        else:
+            for pp in ([pt.xy_plan] + ([pt.xy_plan2] if multi else [])): a_.plot(*pp, "g+", ms=12)
         mark_centres(a_, arm["Om"])
         m = arm["metrics"]
         ttl = f"{nm}\ntumour {m['tumour_cov']:.0%}  target {m['target_cov']:.0%}  Dice {m['dice']:.2f}"
@@ -1192,6 +1285,8 @@ def cfg_from_args(a):
     cfg = Config(organ=a.organ, gauge=a.gauge, power_w=a.power, t_end_s=a.time)
     cfg.lam_bary = getattr(a, "lam_bary", cfg.lam_bary)
     cfg.min_needle_sep_mm = getattr(a, "min_sep", cfg.min_needle_sep_mm)
+    cfg.n2_intro_s = getattr(a, "n2_intro", cfg.n2_intro_s)
+    cfg.err_scale = getattr(a, "err_scale", cfg.err_scale)
     if getattr(a, "power_levels", None):
         try: lv = sorted({float(x) for x in a.power_levels.split(",")})
         except ValueError: sys.exit("--power-levels must be a comma-separated list, e.g. 0,0.25,0.5,0.75,1")
@@ -1227,17 +1322,24 @@ def add_common(p):
     p.add_argument("--lam-bary", dest="lam_bary", type=float, default=0.0, help="two-needle planner: penalty per mm of barycentre offset (default 0 = off)")
     p.add_argument("--min-sep", dest="min_sep", type=float, default=6.0, help="two-needle: minimum needle-to-needle distance [mm]")
     p.add_argument("--show-bary", dest="show_bary", action="store_true", help="debug: show barycentre markers / offsets")
+    p.add_argument("--report-bary", dest="report_bary", action="store_true", help="include the barycentre offset among the reported endpoints (automatic with --arms configs)")
+    p.add_argument("--n2-intro", dest="n2_intro", type=float, default=30.0, help="n2_adaptive: time [s] at which needle #2 is introduced (or use n2_adaptive@S)")
+    p.add_argument("--err-scale", dest="err_scale", type=float, default=1.0, help="multiplier on all needle placement errors (robustness to navigation error)")
 
 
 def parse_arms(spec, needles):
+    """'configs' expands to the four needle configurations; 'n2_adaptive@S' sets the introduction time."""
     valid = valid_arms(needles)
+    if spec and spec.strip() == "configs":
+        spec = ",".join(CONFIG_ARMS)
     arms = []
     for x in (spec.split(",") if spec else default_arms(needles)):
-        x = x.strip()
-        x = {"adaptive": "steer", "single_adaptive": "single_steer"}.get(x, x)
+        x = {"adaptive": "steer", "single_adaptive": "single_steer"}.get(x.strip(), x.strip())
+        base, at, val = x.partition("@")
+        try: ok = base in valid and (not at or (base == "n2_adaptive" and float(val) >= 0))
+        except ValueError: ok = False
+        if x and not ok: sys.exit(f"unknown arm '{x}' for --needles {needles}; valid: {valid} (n2_adaptive@<seconds> allowed)")
         if x and x not in arms: arms.append(x)
-    bad = [x for x in arms if x not in valid]
-    if bad: sys.exit(f"unknown arm(s) {bad} for --needles {needles}; valid: {valid}")
     return arms
 
 
@@ -1251,6 +1353,8 @@ def parse_pairs(spec, arms):
             if A not in arms or B not in arms: sys.exit(f"--compare arms must be among --arms {arms}")
             pairs.append((A, B))
         return pairs
+    if list(arms) == list(CONFIG_ARMS):                              # 1->2 (2nd needle), 2->3 (adaptive intro), 3->4 (flexibility)
+        return [(arms[i], arms[i + 1]) for i in range(len(arms) - 1)]
     pairs = [(arms[0], b) for b in arms[1:]]
     if "settings" in arms and "steer" in arms and ("settings", "steer") not in pairs:
         pairs.append(("settings", "steer"))
@@ -1263,6 +1367,7 @@ def _fmt_metrics(m, show_bary=False):
 
 
 def cmd_demo(a):
+    if a.arms and a.arms.strip() == "configs": a.needles = 2
     cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles)
     o = run_trial_arms(a.seed, cfg, arms, a.needles, record=a.plots)
     pt, morph, r1, r2 = o["pt"], o["morph"], o["ranking"], o["ranking2"]
@@ -1277,6 +1382,10 @@ def cmd_demo(a):
               + (f"; planned barycentre offset = {r2[0]['bary_offset']:.2f} mm" if a.show_bary else ""))
     for nm in arms:
         print(f"\n[{nm}] " + _fmt_metrics(o["results"][nm]["metrics"], a.show_bary))
+        if "n2_plan" in o["results"][nm]:
+            q = o["results"][nm]["n2_plan"]
+            print(f"    needle #2 introduced at t = {q['stage'] * cfg.stage_s:g} s: {q['id']} ({q['name']}) at {np.round(q['xy'], 1)}, "
+                  f"power fractions (n1, n2) = {q['pf']}")
     if a.plots:
         make_plots(pt, r1, o["results"], a.out, ranking2=r2, show_bary=a.show_bary); print(f"\nPlots written to {a.out}/")
 
@@ -1292,7 +1401,10 @@ def cmd_analyze(a):
 
 
 def cmd_mc(a):
+    preset = bool(a.arms and a.arms.strip() == "configs")
+    if preset: a.needles = 2
     cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles); pairs = parse_pairs(a.compare, arms)
+    if (a.report_bary or preset) and BARY_ENDPOINT not in ENDPOINTS: ENDPOINTS.append(BARY_ENDPOINT)
     print(f"Arms: {', '.join(arms)}")
     res = monte_carlo(a.n, a.jobs, cfg, needles=a.needles, arms=arms)
     os.makedirs(a.out, exist_ok=True)
@@ -1302,7 +1414,8 @@ def cmd_mc(a):
         print_table(rows, a.n, names=(A, B), title=f"{B} vs {A}")
         with open(f"{a.out}/montecarlo_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
     with open(f"{a.out}/montecarlo_trials.json", "w") as f:
-        json.dump([dict(seed=s, **{"arm_" + k: v for k, v in mm.items()}) for s, mm in res], f, indent=1, default=float)
+        json.dump([dict(seed=s_, patient=info, **{"arm_" + k: v for k, v in mm.items()}) for s_, mm, info in res],
+                  f, indent=1, default=float)
     print(f"\nSaved to {a.out}/")
 
 
