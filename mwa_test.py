@@ -16,14 +16,14 @@ Pipeline implemented
      vessel heat-sink (effective-perfusion model derived from flow rate)
   6. Dual-tuning closed-loop controller: thermal sensing + MWA_TEST (EM-model) sensing,
      confidence-weighted fusion into a treatment-state map M_k, receding-horizon
-     steering with safety gating
-  7. Fixed-vs-adaptive matched-pair Monte Carlo with paired t / Wilcoxon /
+     repositioning with safety gating
+  7. Fixed-vs-repositioning matched-pair Monte Carlo with paired t / Wilcoxon /
      Cohen's dz / Holm correction
   8. TWO-NEEDLE mode (--needles 2): needle #1 is placed by the single-needle planner;
      candidate positions for needle #2 are then explored virtually (nominal model),
      scoring the combined ablation (coverage, healthy / vessel damage, vessel safety)
      AND the offset of the ablation barycentre from the tumour centroid, while the two
-     needle powers are tuned jointly.  The adaptive controller then steers both needles
+     needle powers are tuned jointly.  The repositioning controller then moves both needles
      (coordinate descent over per-needle shift / angle / power, with a minimum
      needle-to-needle separation).  Heating of the two antennas is a LINEAR
      SUPERPOSITION of their SAR patterns (no antenna-antenna coupling is modelled).
@@ -31,22 +31,22 @@ Pipeline implemented
        fixed              needle(s) frozen at the insertion pose, planned power held
        settings           needle(s) frozen in position AND angle; the controller tunes only
                           power fraction and dwell (duty cycle) per 10 s stage
-       steer              controller may shift / re-angle the needle(s) AND tune power / dwell
+       suggested_repositioning              controller may shift / re-angle the needle(s) AND tune power / dwell
        settings_n1frozen  (2 needles) needle #1 frozen (pose, and power if --freeze-n1-power);
                           needle #2 settings-only (frozen pose, power / dwell tuned)
-       steer_n1frozen     (2 needles) needle #1 pose frozen (power per --freeze-n1-power);
-                          needle #2 fully steerable ("add a 2nd needle without moving the 1st")
-     In a 2-needle trial, single_fixed / single_settings / single_steer run the same
+       suggested_repositioning_n1frozen     (2 needles) needle #1 pose frozen (power per --freeze-n1-power);
+                          needle #2 fully repositionable ("add a 2nd needle without moving the 1st")
+     In a 2-needle trial, single_fixed / single_settings / single_suggested_repositioning run the same
      arms on needle #1 alone (matched single-needle reference).
-       n2_adaptive[@S]    (2 needles) needle #1 inserted and held fixed from t = 0; needle #2 is NOT
+       n2_repositioning[@S]    (2 needles) needle #1 inserted and held fixed from t = 0; needle #2 is NOT
                           present at first.  At t = S seconds (default --n2-intro, 30 s) the
                           fused treatment-state map is read, the best position / angle for needle #2
                           and the power fractions of both needles are chosen by virtual exploration
                           from that state, needle #2 is inserted (with its own placement error) and
                           both needles then stay fixed ("introduce a second needle adaptively").
  10. NEEDLE-CONFIGURATION EXPERIMENT (--arms configs, 2 needles, paired on the same seeds):
-       1 single_fixed   one needle, fixed          3 n2_adaptive   needle 1 fixed + needle 2 introduced adaptively
-       2 fixed          two needles, both fixed    4 steer         both needles repositionable
+       1 single_fixed   one needle, fixed          3 n2_repositioning   needle 1 fixed + needle 2 introduced adaptively
+       2 fixed          two needles, both fixed    4 suggested_repositioning         both needles repositionable
      Default comparisons: 1:2 (gain of a 2nd needle), 2:3 (gain of introducing it adaptively),
      3:4 (value of full flexibility).  The barycentre offset and coverage per kJ are reported for this preset.
      Optional extras (montecarlo): --ni A:B [--ni-margin 0.05]  one-sided paired NON-INFERIORITY test of A vs B
@@ -63,8 +63,8 @@ Usage
   python mwa_test.py demo --organ kidney --gauge 15 --power 30 --time 90
   python mwa_test.py demo --seed 29 --needles 2 --plots
   python mwa_test.py montecarlo --n 20 --jobs 4 --needles 2 --out results2
-  python mwa_test.py montecarlo --n 20 --arms fixed,settings,steer --compare settings:steer
-  python mwa_test.py demo --needles 2 --arms fixed,steer_n1frozen,steer --no-freeze-n1-power --plots
+  python mwa_test.py montecarlo --n 20 --arms fixed,settings,suggested_repositioning --compare settings:suggested_repositioning
+  python mwa_test.py demo --needles 2 --arms fixed,suggested_repositioning_n1frozen,suggested_repositioning --no-freeze-n1-power --plots
 """
 from __future__ import annotations
 import argparse, json, os, sys
@@ -109,7 +109,7 @@ class Config:
     sigma_T: float = 2.0               # thermometry noise [C]
     pos_sigma_mm: float = 0.6          # MWA_TEST probe-position sensing noise
     theta_sigma_deg: float = 3.0       # MWA_TEST angle-of-arrival sensing noise
-    exec_sigma_mm: float = 0.3         # steering execution noise
+    exec_sigma_mm: float = 0.3         # repositioning execution noise
     # safety
     vessel_T_limit: float = 50.0
     nontarget_om_limit: float = 3.0    # controller gate
@@ -138,8 +138,11 @@ class Config:
     duty_levels: tuple = (0.25, 0.5, 0.75, 1.0)  # dwell: fraction of each stage the needle is ON
     allow_dwell: bool = True           # let the controller choose a per-stage duty cycle
     freeze_n1_power: bool = True       # *_n1frozen arms: hold needle #1 at its planned power too
-    n2_intro_s: float = 30.0           # n2_adaptive: time at which needle #2 is introduced [s]
+    n2_intro_s: float = 30.0           # n2_repositioning: time at which needle #2 is introduced [s]
     err_scale: float = 1.0             # multiplies every needle placement error (robustness to navigation error)
+    n1_placement: str = "random"       # needle #1 placement, varied per simulation: planned | random | eccentric | top
+    n1_alt_names: tuple = ("CENTRAL", "CENTRAL_MINOR", "ECCENTRIC_50", "ECCENTRIC_75", "BOUNDARY")   # pool for random / eccentric
+    n1_ecc_min_mm: float = 4.0         # 'eccentric': keep placements whose predicted ablation barycentre is >= this far from the ideal centre
 
 
 G_VOL = None  # set in init_norm()
@@ -316,13 +319,20 @@ def ablation_barycenter(Om, weight=True):
     return np.array([X[abl].mean(), Y[abl].mean()])
 
 
-def bary_offset(Om, rg, none_value=30.0):
-    """Distance [mm] between the ablation barycentre and the tumour centroid
-    (none_value if nothing is ablated, so that statistics stay finite)."""
+def ideal_centre(rg):
+    """Centre of the DESIRED ablation (target_eval = margin zone without the vessel ring).  It differs from the
+    tumour centroid when the vessel forces an asymmetric ablation."""
+    return np.array([X[rg.target_eval].mean(), Y[rg.target_eval].mean()])
+
+
+def bary_offset(Om, rg, none_value=30.0, ref="tumour"):
+    """Distance [mm] between the ablation barycentre and the tumour centroid (ref='tumour') or the ideal
+    centre of the desired ablation (ref='target').  none_value if nothing is ablated."""
     b = ablation_barycenter(Om)
     if b is None:
         return none_value
-    return float(np.linalg.norm(b - np.array([X[rg.tumour].mean(), Y[rg.tumour].mean()])))
+    c = np.array([X[rg.tumour].mean(), Y[rg.tumour].mean()]) if ref == "tumour" else ideal_centre(rg)
+    return float(np.linalg.norm(b - c))
 
 
 # ----------------------------------------------------------------------------
@@ -366,6 +376,12 @@ class Patient:
     err_vec2: np.ndarray = None
     aoa_bias2: float = 0.0
     cal2: float = 1.0
+    n1_id: str = ""                          # candidate chosen for needle #1 (planned or alternative placement)
+    n1_name: str = ""
+    n2_name: str = ""                        # candidate chosen for needle #2 by the offline two-needle plan
+    n1_bary_pred: float = float("nan")       # predicted offset [mm] of the needle-#1-only ablation barycentre from the ideal centre
+    n1_bary_xy: np.ndarray = None
+    target_shift_mm: float = 0.0             # tumour centroid -> desired-ablation (target) centroid [mm]: asymmetry of the objective
 
 
 def make_patient(seed: int, cfg: Config) -> Patient:
@@ -527,10 +543,41 @@ def plan_probe(pt: Patient, cfg: Config):
         T, Om = advance(np.full((N, N), T_B), np.zeros((N, N)), nom, cd["xy"], cd["theta"], cfg.power_w, n)
         cd["metrics"] = evaluate(Om, rg); cd["confirmed"] = objective(cd["metrics"])
     top.sort(key=lambda d: -d["confirmed"])
-    best = top[0]
-    pt.xy_plan, pt.theta_plan = best["xy"].copy(), best["theta"]
-    pt.probe_start = best["xy"] + cfg.err_scale * pt.err_vec
+    best = top[0]                                                   # best confirmed single-needle plan
+    ideal = ideal_centre(rg)
+    chosen = best if cfg.n1_placement == "planned" else _pick_alternative_n1(pt, cfg, cands, top, nom, ideal)
+    pt.xy_plan, pt.theta_plan = chosen["xy"].copy(), chosen["theta"]
+    pt.probe_start = chosen["xy"] + cfg.err_scale * pt.err_vec
+    pt.n1_id, pt.n1_name = chosen.get("id", ""), chosen["name"]
+    _, Om1 = advance(np.full((N, N), T_B), np.zeros((N, N)), nom, pt.xy_plan, pt.theta_plan, cfg.power_w, n)
+    b1 = ablation_barycenter(Om1)                                   # predicted needle-#1-only ablation
+    pt.n1_bary_xy = None if b1 is None else b1
+    pt.n1_bary_pred = 30.0 if b1 is None else float(np.linalg.norm(b1 - ideal))
+    pt.target_shift_mm = float(np.linalg.norm(ideal - np.array([X[rg.tumour].mean(), Y[rg.tumour].mean()])))
     return top, morph
+
+
+def _pick_alternative_n1(pt, cfg, cands, top, nom, ideal):
+    """Needle #1 is NOT frozen at one plan across simulations: one alternative placement is drawn per patient
+    (seeded), so that the first ablation starts centred in some simulations and off-centre in others.
+      random    uniform over the admissible inside / boundary candidates (cfg.n1_alt_names)
+      eccentric same pool restricted to placements whose predicted single-needle ablation barycentre lies
+                >= cfg.n1_ecc_min_mm from the ideal centre (forces an asymmetric first ablation)
+      top       uniform over the top-k confirmed plans"""
+    rng = np.random.default_rng(40_000 + pt.seed)
+    if cfg.n1_placement == "top":
+        pool = list(top)
+    else:
+        pool = [c for c in cands if c["name"] in cfg.n1_alt_names] or list(cands)
+        if cfg.n1_placement == "eccentric":
+            offs = []
+            for cd in pool:
+                hit = sar_field(nom.sigma, nom.rho, cd["xy"], cd["theta"], cfg.power_w) * cfg.t_end_s / nom.c >= cfg.coarse_dose_K
+                b = ablation_barycenter(hit.astype(float))
+                offs.append(30.0 if b is None else float(np.linalg.norm(b - ideal)))
+            ecc = [c for c, o in zip(pool, offs) if o >= cfg.n1_ecc_min_mm]
+            pool = ecc or [pool[int(np.argmax(offs))]]
+    return pool[int(rng.integers(len(pool)))]
 
 
 def plan_two_probes(pt: Patient, cfg: Config):
@@ -583,13 +630,14 @@ def plan_two_probes(pt: Patient, cfg: Config):
     pt.xy_plan2, pt.theta_plan2 = best["xy"].copy(), best["theta"]
     pt.pf_plan = tuple(float(v) for v in best["pf"])
     pt.probe_start2 = best["xy"] + cfg.err_scale * pt.err_vec2
+    pt.n2_name = best["name"]
     return top, morph
 
 
 # ----------------------------------------------------------------------------
 # Dual-tuning closed-loop controller
 # ----------------------------------------------------------------------------
-def plan_n2_online(pt: Patient, cfg: Config, MT, MOm, gain, est_p1, est_th1, n_rem):
+def plan_n2_online(pt: Patient, cfg: Config, MT, MOm, gain, est_p1, est_th1, n_rem, rng=None):
     """Introduce needle #2 from the OBSERVED state.  Starting from the fused treatment-state
     estimate (MT, MOm) with needle #1 at its estimated pose, every admissible pose for needle #2 is
     explored virtually for the remaining n_rem steps (coarse screen of the still-untreated target,
@@ -608,7 +656,11 @@ def plan_n2_online(pt: Patient, cfg: Config, MT, MOm, gain, est_p1, est_th1, n_r
         tot, new = hit | done, hit & ~done
         cd["coarse"] = float(tot[rg.tumour].mean() + tot[rg.target_eval].mean()
                              - new[rg.band].mean() - 2 * new[rg.vessel_ring].mean())
-    top = sorted(cands, key=lambda d: -d["coarse"])[:cfg.top_k_exact]
+    if rng is not None:                                              # control arm: random admissible placement, power still tuned
+        pool = [c for c in cands if c["name"] in cfg.n1_alt_names] or cands
+        top = [pool[int(rng.integers(len(pool)))]]
+    else:
+        top = sorted(cands, key=lambda d: -d["coarse"])[:cfg.top_k_exact]
     best = None
     for cd in top:                                                   # exact confirmation + joint power tuning
         for pf1 in cfg.power_grid:
@@ -658,10 +710,22 @@ def _cost(T, Om, rg, cfg, e_frac):
 # ----------------------------------------------------------------------------
 # Control arms
 # ----------------------------------------------------------------------------
-ARMS_1 = ("fixed", "settings", "steer")
-ARMS_2 = ("fixed", "settings", "settings_n1frozen", "steer_n1frozen", "steer", "n2_adaptive")
-_ARM_OFFSET = dict(fixed=0, steer=1, settings=2, settings_n1frozen=3, steer_n1frozen=4, n2_adaptive=5)   # RNG stream offsets
-CONFIG_ARMS = ("single_fixed", "fixed", "n2_adaptive", "steer")   # the four needle configurations (--arms configs)
+ARMS_1 = ("fixed", "settings", "suggested_repositioning")
+ARMS_2 = ("fixed", "settings", "settings_n1frozen", "suggested_repositioning_n1frozen", "suggested_repositioning",
+          "n2_repositioning", "n2_random")
+STAGED_ARMS = ("n2_repositioning", "n2_random")                      # needle #2 introduced during the treatment
+_ARM_OFFSET = dict(fixed=0, suggested_repositioning=1, settings=2, settings_n1frozen=3,
+                   suggested_repositioning_n1frozen=4, n2_repositioning=5, n2_random=6)   # RNG stream offsets
+CONFIG_ARMS = ("single_fixed", "fixed", "n2_repositioning", "suggested_repositioning")   # the four needle configurations (--arms configs)
+LEGACY_ARMS = dict(steer="suggested_repositioning", adaptive="suggested_repositioning",
+                   steer_n1frozen="suggested_repositioning_n1frozen", n2_adaptive="n2_repositioning")
+
+
+def canon_arm(x):
+    """Map legacy arm names (steer, adaptive, steer_n1frozen, n2_adaptive; with 'single_' prefix / '@S' suffix) to the current names."""
+    x = x.strip(); pre = "single_" if x.startswith("single_") else ""
+    base, at, val = x[len(pre):].partition("@")
+    return pre + LEGACY_ARMS.get(base, base) + at + val
 
 
 @dataclass
@@ -691,14 +755,14 @@ def controls_for(mode, cfg, K):
     dw, nf = bool(cfg.allow_dwell), (False,) * K
     if mode == "settings":
         return Controls(False, True, dw, (True,) * K, nf)
-    if mode == "steer":
+    if mode == "suggested_repositioning":
         return Controls(True, True, dw, nf, nf)
     if K < 2:
         raise ValueError(f"arm '{mode}' needs two needles")
     fp = (bool(cfg.freeze_n1_power),) + (False,) * (K - 1)
     if mode == "settings_n1frozen":
         return Controls(False, True, dw, (True,) * K, fp)
-    if mode == "steer_n1frozen":
+    if mode == "suggested_repositioning_n1frozen":
         return Controls(True, True, dw, (True,) + (False,) * (K - 1), fp)
     raise ValueError(f"unknown arm '{mode}'")
 
@@ -883,8 +947,8 @@ def choose_action_multi(MT, MOm, est_probes, est_thetas, gain, pt, cfg, energy_l
 
 
 def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
-    """Single-needle arm.  mode: fixed | settings | steer  ('adaptive' is an alias of 'steer')."""
-    mode = "steer" if mode == "adaptive" else mode
+    """Single-needle arm.  mode: fixed | settings | suggested_repositioning  ('adaptive' is an alias of 'suggested_repositioning')."""
+    mode = canon_arm(mode)
     assert mode in ARMS_1, f"single-needle arms: {ARMS_1}"
     ctl = controls_for(mode, cfg, 1)
     rng = np.random.default_rng(10_000 + pt.seed + _ARM_OFFSET[mode])
@@ -897,6 +961,7 @@ def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
     budget = cfg.power_w * pt.cal * cfg.t_end_s
     tmax = dict(vessel=T_B, healthy=T_B, domain=T_B)
     hist, trajectory = [], [probe.copy()]
+    path_mm, ang_deg = 0.0, 0.0                                     # parameters changed: repositioned path / angle
     for k in range(n_stages):
         shift, dth, pf, duty, Om_pred = np.zeros(2), 0.0, 1.0, 1.0, None
         est_probe = probe + rng.normal(0, cfg.pos_sigma_mm, 2)
@@ -908,6 +973,7 @@ def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
             if act is not None: shift, dth, pf, duty = act
         if np.any(shift):
             probe = probe + shift + rng.normal(0, cfg.exec_sigma_mm, 2)
+        path_mm += float(np.linalg.norm(shift)); ang_deg += abs(float(dth))
         theta_cmd += dth
         theta_act = theta_cmd + pt.aoa_bias
         est_probe = probe + rng.normal(0, cfg.pos_sigma_mm, 2)      # MWA_TEST sensing of the new pose
@@ -938,7 +1004,7 @@ def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
             rec.update(gain=gain, fused_tumour_cov=float((MOm[rg.tumour] >= 1).mean()),
                        fused_target_cov=float((MOm[rg.target_eval] >= 1).mean()),
                        disagreement_frac=float(dis[rg.target_full | (rg.dist_tumour < 12)].mean()),
-                       steer_dir_deg=(float(np.degrees(np.arctan2(shift[1], shift[0]))) if np.any(shift) else None))
+                       repositioning_dir_deg=(float(np.degrees(np.arctan2(shift[1], shift[0]))) if np.any(shift) else None))
             if record:
                 rec["map"] = dict(treated=MOm >= 1, untreated=rg.target_eval & (MOm < 1),
                                   predicted_future=(Om_pred >= 1) & (MOm < 1) if Om_pred is not None else None,
@@ -947,24 +1013,26 @@ def run_arm(pt: Patient, cfg: Config, mode: str, record=False):
             MOm = Om_th; MT = Tm
         if Om_th[rg.nontarget].max() > cfg.interlock_om and not shutdown:
             shutdown = True; rec["interlock"] = True                # hard safety interlock, all arms
+        b_ = ablation_barycenter(Om); rec["bary_xy"] = None if b_ is None else b_.copy()   # true ablation barycentre (analysis only)
         hist.append(rec); trajectory.append(probe.copy())
     met = evaluate(Om, rg)
     met.update(rf_energy_J=energy, budget_J=budget, tmax_vessel=float(tmax["vessel"]),
                tmax_healthy=float(tmax["healthy"]), tmax_domain=float(tmax["domain"]),
-               max_om_domain=float(Om.max()), shutdown=shutdown, bary_offset_mm=bary_offset(Om, rg))
+               max_om_domain=float(Om.max()), shutdown=shutdown, bary_offset_mm=bary_offset(Om, rg),
+               bary_offset_target_mm=bary_offset(Om, rg, ref="target"), shift_mm_total=path_mm, angle_change_deg_total=ang_deg)
     return dict(metrics=met, T=T, Om=Om, history=hist, trajectory=np.array(trajectory))
 
 
 def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
     """Two-needle arm (same sensing / fusion / interlock logic as run_arm).
-    mode: fixed | settings | settings_n1frozen | steer_n1frozen | steer | n2_adaptive[@seconds]
+    mode: fixed | settings | settings_n1frozen | suggested_repositioning_n1frozen | suggested_repositioning | n2_repositioning[@seconds]
     'fixed' holds both needles at the insertion pose and at the PLANNED joint power fractions.
-    'n2_adaptive' starts with needle #1 alone and introduces needle #2 at t = intro time from the
+    'n2_repositioning' starts with needle #1 alone and introduces needle #2 at t = intro time from the
     observed (fused) treatment state; both needles are then held fixed (see module docstring)."""
-    mode = "steer" if mode == "adaptive" else mode
+    mode = canon_arm(mode)
     base, _, intro_txt = mode.partition("@")
     assert base in ARMS_2, f"two-needle arms: {ARMS_2}"
-    staged = base == "n2_adaptive"
+    staged = base in STAGED_ARMS
     K = 2
     ctl = None if staged else controls_for(base, cfg, K)
     intro_s = float(intro_txt) if intro_txt else cfg.n2_intro_s
@@ -984,6 +1052,7 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
     budget = cfg.power_w * sum(cals) * cfg.t_end_s
     tmax = dict(vessel=T_B, healthy=T_B, domain=T_B)
     hist, traj = [], [[p.copy()] for p in probes]
+    path_mm, ang_deg = 0.0, 0.0
     for k in range(n_stages):
         shifts, dths, duties, Om_pred = [np.zeros(2) for _ in range(K)], [0.0] * K, [1.0] * K, None
         pfs = list(pf_stage) if staged else list(pt.pf_plan)
@@ -994,7 +1063,8 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
             if active[i]: est_thetas[i] = theta_cmd[i] + bias[i] + rng.normal(0, cfg.theta_sigma_deg)
         if staged and not active[1] and k == k_intro and not shutdown:
             # --- introduce needle #2 from the observed treatment state --------------------------
-            n2_plan = plan_n2_online(pt, cfg, MT, MOm, gain, est_probes[0], est_thetas[0], (n_stages - k) * n_stage)
+            n2_plan = plan_n2_online(pt, cfg, MT, MOm, gain, est_probes[0], est_thetas[0], (n_stages - k) * n_stage,
+                                     rng=np.random.default_rng(50_000 + pt.seed) if base == "n2_random" else None)
             n2_plan["stage"] = k
             probes[1] = n2_plan["xy"] + cfg.err_scale * pt.err_vec2          # insertion with its own placement error
             theta_cmd[1] = n2_plan["theta"]
@@ -1011,6 +1081,7 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
         for i in range(K):
             if np.any(shifts[i]):
                 probes[i] = probes[i] + shifts[i] + rng.normal(0, cfg.exec_sigma_mm, 2)
+        path_mm += sum(float(np.linalg.norm(v)) for v in shifts); ang_deg += sum(abs(float(v)) for v in dths)
         theta_cmd = [theta_cmd[i] + dths[i] for i in range(K)]
         theta_act = [theta_cmd[i] + bias[i] for i in range(K)]
         est_probes = [probes[i] + rng.normal(0, cfg.pos_sigma_mm, 2) if active[i] else None for i in range(K)]   # sensing of the new poses
@@ -1053,13 +1124,17 @@ def run_arm_multi(pt: Patient, cfg: Config, mode: str, record=False):
             MOm = Om_th; MT = Tm
         if Om_th[rg.nontarget].max() > cfg.interlock_om and not shutdown:
             shutdown = True; rec["interlock"] = True
+        b_ = ablation_barycenter(Om); rec["bary_xy"] = None if b_ is None else b_.copy()
         hist.append(rec)
         for i in range(K):
             traj[i].append(probes[i].copy())
     met = evaluate(Om, rg)
     met.update(rf_energy_J=energy, budget_J=budget, tmax_vessel=float(tmax["vessel"]),
                tmax_healthy=float(tmax["healthy"]), tmax_domain=float(tmax["domain"]),
-               max_om_domain=float(Om.max()), shutdown=shutdown, bary_offset_mm=bary_offset(Om, rg))
+               max_om_domain=float(Om.max()), shutdown=shutdown, bary_offset_mm=bary_offset(Om, rg),
+               bary_offset_target_mm=bary_offset(Om, rg, ref="target"), shift_mm_total=path_mm, angle_change_deg_total=ang_deg)
+    if staged:
+        met["n2_intro_s"] = float(n2_plan["stage"] * cfg.stage_s) if n2_plan is not None else float("nan")
     trajs = [np.array(t) for t in traj]
     out = dict(metrics=met, T=T, Om=Om, history=hist, trajectory=trajs[0], trajectories=trajs)
     if n2_plan is not None:
@@ -1077,7 +1152,7 @@ def run_named_arm(pt, cfg, arm, needles, record=False):
     return (run_arm if needles == 1 else run_arm_multi)(pt, cfg, arm, record)
 
 
-def run_trial_arms(seed, cfg=None, arms=("fixed", "steer"), needles=1, record=False):
+def run_trial_arms(seed, cfg=None, arms=("fixed", "suggested_repositioning"), needles=1, record=False):
     """Plan (needle #1, and needle #2 + joint powers if needles == 2), then run every named arm
     on the SAME patient.  Returns dict(pt, ranking, ranking2, morph, results={arm: result})."""
     cfg = cfg or Config(); init_norm(cfg)
@@ -1089,16 +1164,17 @@ def run_trial_arms(seed, cfg=None, arms=("fixed", "steer"), needles=1, record=Fa
 
 
 def run_trial(seed, cfg=None, record=False):
-    """Legacy single-needle helper: fixed vs steer ('adaptive')."""
-    o = run_trial_arms(seed, cfg, ("fixed", "steer"), 1, record)
-    return o["pt"], o["ranking"], o["morph"], o["results"]["fixed"], o["results"]["steer"]
+    """Legacy single-needle helper: fixed vs suggested_repositioning ('adaptive')."""
+    o = run_trial_arms(seed, cfg, ("fixed", "suggested_repositioning"), 1, record)
+    return o["pt"], o["ranking"], o["morph"], o["results"]["fixed"], o["results"]["suggested_repositioning"]
 
 
 # ----------------------------------------------------------------------------
 # Monte Carlo + statistics
 # ----------------------------------------------------------------------------
 # Barycentre offset is still computed (metrics['bary_offset_mm']) but is NOT a reported endpoint.
-BARY_ENDPOINT = ("bary_offset_mm", "Ablation-barycentre offset (mm)")   # opt-in (--report-bary / --arms configs)
+BARY_ENDPOINT = ("bary_offset_mm", "Barycentre offset to tumour centroid (mm)")      # opt-in (--report-bary / --arms configs)
+BARY_TARGET_ENDPOINT = ("bary_offset_target_mm", "Barycentre offset to ideal centre (mm)")   # ideal = centre of the desired ablation
 EFFICIENCY_ENDPOINT = ("target_cov_per_kJ", "Target coverage per kJ")   # opt-in (--report-efficiency / --arms configs)
 ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) coverage"), ("dice", "Target Dice"),
              ("healthy_dmg", "Mean healthy damage"), ("vessel_dmg", "Mean vessel damage"),
@@ -1108,13 +1184,30 @@ ENDPOINTS = [("tumour_cov", "Tumour coverage"), ("target_cov", "Target (margin) 
 def _mc_worker(args):
     seed, cfg, needles, arms = args
     o = run_trial_arms(seed, cfg, arms, needles)
-    rg = o["pt"].rg
-    info = dict(min_tumour_vessel_mm=float(rg.dist_vessel[rg.tumour].min()), tumour_area_px=int(rg.tumour.sum()))
+    pt = o["pt"]; rg = pt.rg
+    tc, ideal = np.array([X[rg.tumour].mean(), Y[rg.tumour].mean()]), ideal_centre(rg)
     mets = {}
     for a in arms:
         m = dict(o["results"][a]["metrics"])
         m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)   # efficiency: coverage per kJ delivered
         mets[a] = m
+    info = dict(min_tumour_vessel_mm=float(rg.dist_vessel[rg.tumour].min()), tumour_area_px=int(rg.tumour.sum()),
+                tumour_area_mm2=float(rg.tumour.sum() * DX_MM ** 2), target_full_px=int(rg.target_full.sum()),
+                target_eval_px=int(rg.target_eval.sum()), target_shift_mm=pt.target_shift_mm,
+                n1_name=pt.n1_name, n1_rel_xy=[float(v) for v in (pt.xy_plan - tc)], n1_bary_pred_mm=float(pt.n1_bary_pred))
+    if needles == 2:
+        info.update(n2_name=pt.n2_name, n2_rel_xy=[float(v) for v in (pt.xy_plan2 - tc)], n2_pf=[float(v) for v in pt.pf_plan])
+        if pt.n1_bary_xy is not None:                                # does the offline needle-#2 plan point to the missing side?
+            d1, d2 = ideal - pt.n1_bary_xy, pt.xy_plan2 - pt.xy_plan
+            if np.linalg.norm(d1) > 1e-6 and np.linalg.norm(d2) > 1e-6:
+                info["n2_dir_cos"] = float(d1 @ d2 / (np.linalg.norm(d1) * np.linalg.norm(d2)))
+    online = {}
+    for a in arms:
+        q = o["results"][a].get("n2_plan")
+        if q is not None:
+            online[a] = dict(name=q["name"], rel_xy=[float(v) for v in (q["xy"] - tc)], pf=[float(v) for v in q["pf"]],
+                             intro_s=float(q["stage"] * cfg.stage_s))
+    info["n2_online"] = online
     return seed, mets, info
 
 
@@ -1155,7 +1248,7 @@ def monte_carlo(n=40, jobs=1, cfg=None, seed0=1, needles=1, arms=None):
 
 
 def default_arms(needles):
-    return ("fixed", "settings", "steer") if needles == 1 else ("fixed", "settings_n1frozen", "steer_n1frozen", "steer")
+    return ("fixed", "settings", "suggested_repositioning") if needles == 1 else ("fixed", "settings_n1frozen", "suggested_repositioning_n1frozen", "suggested_repositioning")
 
 
 def compare_arms(res, A, B):
@@ -1189,98 +1282,304 @@ def print_noninferiority(rows, A, B, n):
         print(f"{r['endpoint']:32s}{r['mean_diff']:+12.3f}{r['lower95_one_sided']:+18.3f}{r['p_noninferiority']:10.3f}{str(r['noninferior']):>15s}")
 
 
-def print_stratified(res, arms, pairs):
-    """Arm means and paired differences in two strata: tumours near / far from the vessel
-    (median split of the minimum tumour-vessel distance)."""
-    dist = np.array([r[2]["min_tumour_vessel_mm"] for r in res]); med = float(np.median(dist))
+def print_table(rows, n, names=("A", "B"), title=None):
+    A, B = names
+    W = max(22, len(A) + 2, len(B) + 2)
+    print(f"\n{title or 'Monte Carlo matched-pair results'} (n = {n}; diff = {B} - {A})")
+    print(f"{'Endpoint':40s}{A:>{W}s}{B:>{W}s}{'Diff [95% CI]':>28s}{'p(t)':>10s}{'dz':>7s}{'Holm p':>10s}")
+    for r in rows:
+        ca, cb = f"{r['mean_a']:.3f}({r['sd_a']:.3f})", f"{r['mean_b']:.3f}({r['sd_b']:.3f})"
+        print(f"{r['endpoint']:40s}{ca:>{W}s}{cb:>{W}s}{r['diff']:+9.3f} [{r['ci_lo']:+.3f},{r['ci_hi']:+.3f}]{r['p_t']:10.2e}{r['cohens_dz']:7.2f}{r['p_holm']:10.2e}")
+
+
+def _w(arms, minimum=20):
+    return max(minimum, max(len(a) for a in arms) + 2)
+
+
+def print_arm_means(res, arms):
+    W = _w(arms)
+    print(f"\nArm means (sd) over n = {len(res)} matched patients")
+    print(f"{'Endpoint':40s}" + "".join(f"{a:>{W}s}" for a in arms))
+    for key, label in ENDPOINTS:
+        cells = []
+        for a in arms:
+            v = np.array([r[1][a][key] for r in res], float)
+            cells.append(f"{v.mean():.3f}({(v.std(ddof=1) if len(v) > 1 else 0):.3f})")
+        print(f"{label:40s}" + "".join(f"{c:>{W}s}" for c in cells))
+    for thr in (0.5, 0.95):                                          # reliability: failure rates
+        print(f"{'Tumour cov < ' + str(thr) + ' (fraction)':40s}" +
+              "".join(f"{np.mean([r[1][a]['tumour_cov'] < thr for r in res]):>{W}.2f}" for a in arms))
+    print(f"{'Interlock shutdown (fraction)':40s}" + "".join(f"{np.mean([float(r[1][a]['shutdown']) for r in res]):>{W}.2f}" for a in arms))
+
+
+REACH_COSTS = [("rf_energy_J", "median RF energy (kJ)", 1e-3), ("healthy_dmg", "median healthy damage", 1.0),
+               ("vessel_dmg", "median vessel damage", 1.0), ("max_nontarget_om", "median max non-target dose", 1.0),
+               ("tmax_vessel", "median vessel Tmax (degC)", 1.0)]
+
+
+def print_reach(res, arms, targets):
+    """[A] For each margin-coverage objective: fraction of patients reaching it per arm and the median cost
+    (energy, healthy damage, vessel damage / temperature, non-target dose) among those who do."""
+    W = _w(arms); out = {}
+    print("\n[A] Margin-coverage objectives: who reaches them, and at what cost")
+    print("    (medians are taken among the patients reaching the objective in that arm - the case mix differs between arms)")
+    for thr in targets:
+        reached = {a: np.array([r[1][a]["target_cov"] >= thr for r in res]) for a in arms}
+        print(f"\n  Objective: margin (target) coverage >= {thr:.0%}")
+        print(f"  {'':34s}" + "".join(f"{a:>{W}s}" for a in arms))
+        print(f"  {'patients reaching it (fraction)':34s}" + "".join(f"{reached[a].mean():>{W}.2f}" for a in arms))
+        out[f"{thr:.2f}"] = {a: dict(fraction=float(reached[a].mean())) for a in arms}
+        for key, lab, sc in REACH_COSTS:
+            cells = []
+            for a in arms:
+                v = np.array([r[1][a][key] for r in res], float)[reached[a]]
+                cells.append(f"{np.median(v) * sc:.3f}" if v.size else "-")
+                if v.size: out[f"{thr:.2f}"][a]["median_" + key] = float(np.median(v) * sc)
+            print(f"  {lab:34s}" + "".join(f"{c:>{W}s}" for c in cells))
+    return out
+
+
+def print_parameter_changes(res, arms):
+    """Which parameters actually change in each arm (what the clinician would have to do differently)."""
+    W = _w(arms)
+    print("\n[A'] Parameters changed (means over patients)")
+    print(f"  {'':44s}" + "".join(f"{a:>{W}s}" for a in arms))
+    def row(label, fn):
+        cells = []
+        for a in arms:
+            try: v = np.array([fn(r[1][a]) for r in res], float); cells.append(f"{np.nanmean(v):.2f}")
+            except (KeyError, TypeError, ZeroDivisionError): cells.append("-")
+        print(f"  {label:44s}" + "".join(f"{c:>{W}s}" for c in cells))
+    row("effective power (RF energy / full-power budget)", lambda m: m["rf_energy_J"] / m["budget_J"])
+    row("needle repositioning path (mm)", lambda m: m["shift_mm_total"])
+    row("total angle change (deg)", lambda m: m["angle_change_deg_total"])
+    row("needle #2 introduced at (s)", lambda m: m["n2_intro_s"])
+
+
+def cost_of_gain(res, arms, base, n_boot=2000, seed=0):
+    """[B] Cost of the gain versus the baseline arm: margin-coverage gain (percentage points) per extra kJ and
+    per extra percentage point of healthy damage, with bootstrap 95 % CI (patients resampled)."""
+    rng = np.random.default_rng(seed); n = len(res); rows = []
+    A = lambda arm, key: np.array([r[1][arm][key] for r in res], float)
+    idx = rng.integers(n, size=(n_boot, n))
+
+    def ratio(num, den):
+        pt_ = num.mean() / den.mean() if den.mean() > 1e-12 else np.nan        # only defined when the cost increases
+        nm, dm = num[idx].mean(1), den[idx].mean(1)
+        if (dm > 0).mean() >= 0.975:
+            r = nm / dm; return pt_, float(np.percentile(r, 2.5)), float(np.percentile(r, 97.5))
+        return pt_, np.nan, np.nan                                   # cost change not clearly positive: ratio unstable
+    for arm in arms:
+        if arm == base: continue
+        dcov = 100 * (A(arm, "target_cov") - A(base, "target_cov"))
+        dkj = (A(arm, "rf_energy_J") - A(base, "rf_energy_J")) / 1000
+        dh = 100 * (A(arm, "healthy_dmg") - A(base, "healthy_dmg"))
+        dnt = A(arm, "max_nontarget_om") - A(base, "max_nontarget_om")
+        dvt = A(arm, "tmax_vessel") - A(base, "tmax_vessel")
+        rk, rh = ratio(dcov, dkj), ratio(dcov, dh)
+        if dcov.mean() > 0 and dkj.mean() <= 0: verdict = "gain at no extra energy"
+        elif dcov.mean() <= 0 and dkj.mean() > 0: verdict = "more energy, no gain"
+        elif dcov.mean() <= 0 and dkj.mean() <= 0: verdict = "less energy, less coverage"
+        else: verdict = ""
+        rows.append(dict(arm=arm, base=base, d_cov_pts=float(dcov.mean()), d_energy_kJ=float(dkj.mean()), d_healthy_pts=float(dh.mean()),
+                         d_max_nontarget=float(dnt.mean()), d_vessel_Tmax=float(dvt.mean()),
+                         cov_pts_per_kJ=float(rk[0]), cov_pts_per_kJ_ci=[rk[1], rk[2]],
+                         cov_pts_per_healthy_pt=float(rh[0]), cov_pts_per_healthy_pt_ci=[rh[1], rh[2]], verdict=verdict))
+    return rows
+
+
+def print_cost_of_gain(rows, base):
+    print(f"\n[B] Cost of the gain versus '{base}' (margin coverage in percentage points; ratios use the means over patients)")
+    W = max(len(r["arm"]) for r in rows) + 2 if rows else 10
+    print(f"  {'arm':{W}s}{'d_cov(pts)':>11s}{'d_E(kJ)':>9s}{'cov/kJ':>9s}{'[95% CI]':>18s}{'d_healthy(pts)':>16s}{'cov/healthy':>12s}{'d_nontarget':>13s}{'d_Tves(C)':>10s}  note")
+    f = lambda v: "   n.d." if not np.isfinite(v) else f"{v:6.2f}"
+    for r in rows:
+        ci = "[n.d.]" if not np.isfinite(r["cov_pts_per_kJ_ci"][0]) else f"[{r['cov_pts_per_kJ_ci'][0]:.1f},{r['cov_pts_per_kJ_ci'][1]:.1f}]"
+        print(f"  {r['arm']:{W}s}{r['d_cov_pts']:+11.1f}{r['d_energy_kJ']:+9.2f}{f(r['cov_pts_per_kJ']):>9s}{ci:>18s}"
+              f"{r['d_healthy_pts']:+16.1f}{f(r['cov_pts_per_healthy_pt']):>12s}{r['d_max_nontarget']:+13.1f}{r['d_vessel_Tmax']:+10.1f}  {r['verdict']}")
+    print("  (n.d. = not defined: the cost change is not clearly positive, so the ratio is unstable)")
+
+
+def print_placement_analysis(res, arms, lam_bary, n1_placement):
+    """Is the benefit of a second needle trivial?  Shows what drives needle #2 and whether the barycentre
+    systematically moves to the centre."""
+    from collections import Counter
+    info = [r[2] for r in res if r[2]]
+    print("\n[C] Placement analysis - is 'put the 2nd needle in the under-treated zone' trivial in this model?")
+    print(f"  needle #1 placement mode: {n1_placement}   |   barycentre penalty in the needle-#2 planner: lam_bary = {lam_bary:g}"
+          + ("  -> unknown (no run_meta.json found next to the trials file)" if lam_bary != lam_bary else
+             ("  -> placement of needle #2 is NOT driven by a barycentre penalty (objective-driven)" if lam_bary == 0 else
+              "  -> placement of needle #2 IS partly driven by the barycentre penalty: an imposed constraint, not an emergent result")))
+    print("  Structural drivers that pull needle #2 towards the centre regardless of lam_bary: (i) candidate positions are anchored on the tumour")
+    print("  centroid (CENTRAL .. OUTSIDE_2), (ii) the objective rewards tumour / margin coverage, (iii) the repositioning controller moves")
+    print("  towards the centroid of untreated target voxels.  The 'n2_random' arm (if run) is the null control for the value of WHERE.")
+    if info and "n1_name" in info[0]:
+        c1 = Counter(i["n1_name"] for i in info)
+        print("  needle #1 placements drawn:", ", ".join(f"{k} x{v}" for k, v in c1.most_common()))
+        bp = np.array([i["n1_bary_pred_mm"] for i in info if i.get("n1_bary_pred_mm") == i.get("n1_bary_pred_mm")])
+        if bp.size: print(f"  needle-#1-only ablation: predicted barycentre offset from the ideal centre = {bp.mean():.1f} mm (range {bp.min():.1f}-{bp.max():.1f})")
+        ts = np.array([i["target_shift_mm"] for i in info]);
+        print(f"  asymmetry of the objective (tumour centroid -> target centroid): mean {ts.mean():.1f} mm (range {ts.min():.1f}-{ts.max():.1f})")
+    i2 = [i for i in info if "n2_name" in i]
+    if i2:
+        c2 = Counter(i["n2_name"] for i in i2)
+        d = np.array([np.hypot(*i["n2_rel_xy"]) for i in i2]); cs = np.array([i["n2_dir_cos"] for i in i2 if "n2_dir_cos" in i])
+        print("  offline needle-#2 plan:", ", ".join(f"{k} x{v}" for k, v in c2.most_common()),
+              f"| distance to tumour centroid {d.mean():.1f} mm")
+        if cs.size: print(f"  direction of needle #2 relative to the missing side of the needle-#1 ablation: mean cos = {cs.mean():+.2f}; points to the missing side in {np.mean(cs > 0):.0%} of cases")
+    for a in arms:
+        on = [i["n2_online"][a] for i in info if a in i.get("n2_online", {})]
+        if on:
+            print(f"  {a}: needle #2 placed online at", ", ".join(f"{k} x{v}" for k, v in Counter(q["name"] for q in on).most_common()),
+                  f"| mean distance to tumour centroid {np.mean([np.hypot(*q['rel_xy']) for q in on]):.1f} mm")
+    ref = "single_fixed" if "single_fixed" in arms else arms[0]
+    print(f"  barycentre of the final ablation versus the reference arm '{ref}' (positive drop = moves towards the target):")
+    for key, lab in (("bary_offset_mm", "offset to tumour centroid"), ("bary_offset_target_mm", "offset to ideal centre")):
+        if key not in res[0][1][ref]: continue
+        r0 = np.array([r[1][ref][key] for r in res], float)
+        for a in arms:
+            if a == ref: continue
+            v = np.array([r[1][a][key] for r in res], float); drop = r0 - v
+            print(f"    {a:34s} {lab:26s}: {r0.mean():5.2f} -> {v.mean():5.2f} mm | drop in {np.mean(drop > 0):.0%} of cases (mean {drop.mean():+.2f} mm)")
+
+
+STRATA = dict(vessel=("min_tumour_vessel_mm", "tumour-vessel distance (mm)"),
+              n1_bary=("n1_bary_pred_mm", "needle-1-only barycentre offset (mm)"),
+              asymmetry=("target_shift_mm", "objective asymmetry, tumour->target centroid (mm)"))
+
+
+def print_stratified(res, arms, pairs, by="vessel"):
+    """Arm means and paired differences in two strata (median split of a patient-level covariate)."""
+    key, label = STRATA[by]
+    vals = np.array([r[2].get(key, np.nan) for r in res], float)
+    if not np.isfinite(vals).any():
+        print(f"\nStratification by {label}: covariate not available in these data"); return
+    med = float(np.nanmedian(vals))
     keys = [("target_cov", "Target coverage"), ("healthy_dmg", "Healthy damage"), ("vessel_dmg", "Vessel damage"),
             ("max_nontarget_om", "Max non-target dose")]
-    for name, mask in ((f"NEAR vessel (distance <= {med:g} mm)", dist <= med), (f"FAR from vessel (distance > {med:g} mm)", dist > med)):
+    W = _w(arms)
+    for name, mask in ((f"LOW  {label} <= {med:.2f}", vals <= med), (f"HIGH {label} > {med:.2f}", vals > med)):
         sub = [r for r, m in zip(res, mask) if m]
         print(f"\nStratum: {name}, n = {len(sub)}")
         if len(sub) < 3:
             print("  too few patients for statistics"); continue
-        print(f"{'':32s}" + "".join(f"{a:>20s}" for a in arms))
-        for key, label in keys:
-            cells = [f"{np.mean([r[1][a][key] for r in sub]):10.3f}({np.std([r[1][a][key] for r in sub], ddof=1):.3f})" for a in arms]
-            print(f"{label:32s}" + "".join(f"{c:>20s}" for c in cells))
-        for A, B in pairs:
-            d = np.array([r[1][B]["target_cov"] - r[1][A]["target_cov"] for r in sub])
-            pv = stats.ttest_rel([r[1][B]["target_cov"] for r in sub], [r[1][A]["target_cov"] for r in sub]).pvalue
-            print(f"  target coverage, {B} - {A}: {d.mean():+.3f} (paired t p = {pv:.3g})")
-
-
-def print_table(rows, n, names=("A", "B"), title=None):
-    A, B = names
-    print(f"\n{title or 'Monte Carlo matched-pair results'} (n = {n}; diff = {B} - {A})")
-    print(f"{'Endpoint':32s}{A:>22s}{B:>22s}{'Diff [95% CI]':>28s}{'p(t)':>10s}{'dz':>7s}{'Holm p':>10s}")
-    for r in rows:
-        print(f"{r['endpoint']:32s}{r['mean_a']:15.3f}({r['sd_a']:.3f}){r['mean_b']:15.3f}({r['sd_b']:.3f})"
-              f"{r['diff']:+9.3f} [{r['ci_lo']:+.3f},{r['ci_hi']:+.3f}]{r['p_t']:10.2e}{r['cohens_dz']:7.2f}{r['p_holm']:10.2e}")
-
-
-def print_arm_means(res, arms):
-    print(f"\nArm means (sd) over n = {len(res)} matched patients")
-    print(f"{'Endpoint':32s}" + "".join(f"{a:>20s}" for a in arms))
-    for key, label in ENDPOINTS:
-        cells = []
-        for a in arms:
-            v = np.array([r[1][a][key] for r in res]); cells.append(f"{v.mean():10.3f}({v.std(ddof=1) if len(v) > 1 else 0:.3f})")
-        print(f"{label:32s}" + "".join(f"{c:>20s}" for c in cells))
-    for thr in (0.5, 0.95):                                          # reliability: failure rates
-        print(f"{'Tumour cov < ' + str(thr) + ' (fraction)':32s}" +
-              "".join(f"{np.mean([r[1][a]['tumour_cov'] < thr for r in res]):>20.2f}" for a in arms))
-    print(f"{'Interlock shutdown (fraction)':32s}" + "".join(f"{np.mean([float(r[1][a]['shutdown']) for r in res]):>20.2f}" for a in arms))
+        print(f"{'':34s}" + "".join(f"{a:>{W}s}" for a in arms))
+        for k_, lab in keys:
+            cells = [f"{np.mean([r[1][a][k_] for r in sub]):.3f}({np.std([r[1][a][k_] for r in sub], ddof=1):.3f})" for a in arms]
+            print(f"{lab:34s}" + "".join(f"{c:>{W}s}" for c in cells))
+        for A_, B_ in pairs:
+            d = np.array([r[1][B_]["target_cov"] - r[1][A_]["target_cov"] for r in sub])
+            pv = stats.ttest_rel([r[1][B_]["target_cov"] for r in sub], [r[1][A_]["target_cov"] for r in sub]).pvalue
+            print(f"  target coverage, {B_} - {A_}: {d.mean():+.3f} (paired t p = {pv:.3g})")
 
 
 # ----------------------------------------------------------------------------
 # Plots
 # ----------------------------------------------------------------------------
-def make_plots(pt, ranking, arms, outdir, ranking2=None, show_bary=False):
-    """arms: {arm_name: result}.  One damage-map panel per arm; one treatment-state map per
-    controlled arm.  The barycentre star / offset text only appears with show_bary (debug)."""
+COV_COLOURS = ["#f2f2f2", "#b2abd2", "#fdb863", "#a6dba0", "#d7191c", "#1b7837"]
+COV_LABELS = ["outside the target", "collateral ablation (healthy tissue)", "margin missed", "margin covered", "tumour missed", "tumour covered"]
+NEEDLE_COLOURS = ["#111111", "#e6007e"]                               # needle #1 black, needle #2 magenta
+
+
+def coverage_image(rg, Om):
+    """Categorical coverage map: 0 outside | 1 collateral | 2 margin missed | 3 margin covered | 4 tumour missed | 5 tumour covered."""
+    abl = Om >= 1.0
+    img = np.zeros((N, N), int)
+    img[abl & ~rg.target_full & ~rg.vessel_ring] = 1
+    marg = rg.target_eval & ~rg.tumour
+    img[marg & ~abl] = 2; img[marg & abl] = 3
+    img[rg.tumour & ~abl] = 4; img[rg.tumour & abl] = 5
+    return img
+
+
+def make_plots(pt, ranking, arms, outdir, ranking2=None, show_bary=False, stage_s=10.0):
+    """arms: {arm_name: result}.  Damage maps show REACHED vs MISSED coverage (tumour / margin) in the background,
+    the needle paths as thick lines (insertion = filled circle, final pose = diamond) and, on every panel, the
+    coverage gain and RF-energy cost relative to the first arm.  Barycentre markers only with show_bary."""
+    import textwrap
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    from matplotlib.lines import Line2D
     os.makedirs(outdir, exist_ok=True)
     rg = pt.rg; ext = [xs[0], xs[-1], xs[0], xs[-1]]
-    tc = np.array([X[rg.tumour].mean(), Y[rg.tumour].mean()])
+    cmap = ListedColormap(COV_COLOURS); ideal = ideal_centre(rg)
+    names = list(arms); ref = names[0]
+    halo = lambda w=2.5: [pe.withStroke(linewidth=w, foreground="white")]
 
-    def contours(ax):
-        ax.contour(X, Y, rg.tumour, [.5], colors="r", linewidths=1.5)
-        ax.contour(X, Y, rg.target_full, [.5], colors="orange", linestyles="--")
-        ax.contour(X, Y, rg.vessel, [.5], colors="b", linewidths=1.5)
+    def outlines(ax, Om=None):
+        ax.contour(X, Y, rg.vessel, [.5], colors="#08519c", linewidths=1.8)
+        ax.contour(X, Y, rg.target_full, [.5], colors="#444444", linestyles="--", linewidths=1.0)
+        if Om is not None: ax.contour(X, Y, Om >= 1, [.5], colors="k", linewidths=1.4)
         ax.set_xlim(-30, 30); ax.set_ylim(-30, 30); ax.set_aspect("equal")
 
-    def mark_centres(ax, Om):
-        ax.plot(*tc, "rx", ms=9, mew=2)                              # tumour centroid
-        if show_bary:
-            b = ablation_barycenter(Om)
-            if b is not None: ax.plot(*b, "w*", ms=13, mec="k")       # ablation barycentre (debug)
+    def needles(ax, trs, labels=True):
+        for j, tr in enumerate(trs):
+            tr = np.asarray(tr, float); tr = tr[np.isfinite(tr[:, 0])]
+            if not len(tr): continue
+            col = NEEDLE_COLOURS[j]
+            ax.plot(tr[:, 0], tr[:, 1], "-", color=col, lw=3.5, solid_capstyle="round", path_effects=halo(6.5), zorder=5)
+            ax.plot(*tr[0], "o", ms=10, mfc=col, mec="white", mew=2, zorder=6)                       # insertion
+            if len(tr) > 1 and np.linalg.norm(tr[-1] - tr[0]) > 0.3:
+                ax.plot(*tr[-1], "D", ms=7, mfc="white", mec=col, mew=2, zorder=6)                  # final pose
+            if labels:
+                ax.annotate(f"N{j + 1}", tr[0], textcoords="offset points", xytext=(7, 7), fontsize=8, fontweight="bold",
+                            color=col, path_effects=halo(), zorder=7)
 
-    names = list(arms)
-    fig, ax = plt.subplots(1, len(names), figsize=(5.0 * len(names) + 1.6, 5.6), squeeze=False)
+    handles = [Patch(fc=c, ec="0.5", label=l) for c, l in zip(COV_COLOURS, COV_LABELS)] + [
+        Line2D([], [], color="k", lw=3.5, label="needle path"), Line2D([], [], marker="o", color="k", ls="", mec="white", ms=9, label="insertion"),
+        Line2D([], [], marker="D", color="k", mfc="white", ls="", ms=7, label="final pose"),
+        Line2D([], [], color="#08519c", lw=1.8, label="vessel"), Line2D([], [], color="#444444", ls="--", label="margin limit"),
+        Line2D([], [], color="k", lw=1.4, label="ablation boundary (Omega >= 1)")]
+
+    fig, ax = plt.subplots(1, len(names), figsize=(4.6 * len(names) + 0.4, 5.4), squeeze=False)
+    mr = arms[ref]["metrics"]
     for a_, nm in zip(ax[0], names):
-        arm = arms[nm]
-        im = a_.imshow(np.log10(arm["Om"] + 1e-3), origin="lower", extent=ext, cmap="inferno", vmin=-3, vmax=2)
-        a_.contour(X, Y, arm["Om"] >= 1, [.5], colors="w")
-        contours(a_)
-        multi = "trajectories" in arm
-        for j, tr in enumerate(arm.get("trajectories", [arm["trajectory"]])):
-            col = "cm"[j]
-            a_.plot(tr[:, 0], tr[:, 1], col + ".-", ms=4)
-            ok_ = np.where(np.isfinite(tr[:, 0]))[0]                   # needle #2 may be inserted late (NaN before)
-            if ok_.size: a_.plot(*tr[ok_[0]], col + "s")
-        if "n2_plan" in arm:                                           # needle #2 chosen online from the observed state
-            a_.plot(*pt.xy_plan, "g+", ms=12); a_.plot(*arm["n2_plan"]["xy"], "gx", ms=11, mew=2)
-        else:
-            for pp in ([pt.xy_plan] + ([pt.xy_plan2] if multi else [])): a_.plot(*pp, "g+", ms=12)
-        mark_centres(a_, arm["Om"])
-        m = arm["metrics"]
-        ttl = f"{nm}\ntumour {m['tumour_cov']:.0%}  target {m['target_cov']:.0%}  Dice {m['dice']:.2f}"
-        if show_bary: ttl += f"\nbarycentre offset {m['bary_offset_mm']:.1f} mm"
-        a_.set_title(ttl + ("\nINTERLOCK" if m["shutdown"] else ""), fontsize=9)
-    fig.colorbar(im, ax=list(ax[0]), label="log10 Arrhenius Ω (white = Ω≥1; x = tumour centroid)", fraction=0.025, pad=0.02)
+        arm = arms[nm]; m = arm["metrics"]
+        a_.imshow(coverage_image(rg, arm["Om"]), origin="lower", extent=ext, cmap=cmap, vmin=0, vmax=5, interpolation="nearest")
+        outlines(a_, arm["Om"])
+        needles(a_, arm.get("trajectories", [arm["trajectory"]]))
+        if show_bary:
+            b = ablation_barycenter(arm["Om"])
+            a_.plot(*ideal, "kd", ms=6); 
+            if b is not None: a_.plot(*b, "w*", ms=13, mec="k", zorder=8)
+        lines = [f"margin {m['target_cov']:.0%} | tumour {m['tumour_cov']:.0%} | RF {m['rf_energy_J'] / 1000:.2f} kJ"]
+        lines.append("reference arm" if nm == ref else
+                     f"vs {textwrap.shorten(ref, 24)}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin, {(m['rf_energy_J'] - mr['rf_energy_J']) / 1000:+.2f} kJ")
+        lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f} C")
+        a_.text(0.02, 0.02, "\n".join(lines), transform=a_.transAxes, fontsize=7, va="bottom",
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="0.6", alpha=0.92), zorder=9)
+        a_.set_title(textwrap.fill(nm.replace("_", " "), 22) + ("\nINTERLOCK" if m["shutdown"] else ""), fontsize=9)
+        a_.set_xticks([]); a_.set_yticks([])
+    fig.subplots_adjust(bottom=0.16, wspace=0.06)
+    fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=7.5, frameon=False, bbox_to_anchor=(0.5, 0.0))
     fig.savefig(f"{outdir}/final_damage_maps.png", dpi=130, bbox_inches="tight"); plt.close(fig)
+
+    # barycentre of the ablation: distance to the ideal centre over time, and its path in the plane
+    fig, ax = plt.subplots(1, 2, figsize=(13, 5))
+    cols = plt.get_cmap("tab10")
+    for i, nm in enumerate(names):
+        hist = arms[nm]["history"]
+        t_ = np.array([(h["stage"] + 1) * stage_s for h in hist])
+        bx = [h.get("bary_xy") for h in hist]
+        off = np.array([np.linalg.norm(b - ideal) if b is not None else np.nan for b in bx])
+        ax[0].plot(t_, off, "-o", ms=3, lw=2, color=cols(i), label=nm.replace("_", " "))
+        pts = np.array([b for b in bx if b is not None])
+        if len(pts):
+            ax[1].plot(pts[:, 0], pts[:, 1], "-", color=cols(i), lw=2, alpha=0.9)
+            ax[1].plot(*pts[0], "o", color=cols(i), mec="white", ms=7); ax[1].plot(*pts[-1], "D", color=cols(i), mec="white", ms=7)
+    if pt.n1_bary_xy is not None:
+        ax[1].plot(*pt.n1_bary_xy, "o", mfc="none", mec="k", mew=1.5, ms=11, label="needle-1-only prediction")
+    ax[1].plot(*ideal, "kd", ms=8, label="ideal centre (desired ablation)")
+    ax[1].contour(X, Y, rg.tumour, [.5], colors="#d7191c", linewidths=1.4); ax[1].contour(X, Y, rg.target_full, [.5], colors="#444444", linestyles="--")
+    ax[1].contour(X, Y, rg.vessel, [.5], colors="#08519c", linewidths=1.6)
+    ax[1].set_xlim(-25, 25); ax[1].set_ylim(-25, 25); ax[1].set_aspect("equal")
+    ax[0].set_xlabel("time (s)"); ax[0].set_ylabel("distance: ablation barycentre -> ideal centre (mm)"); ax[0].legend(fontsize=7)
+    ax[0].set_title("Evolution of the ablation barycentre")
+    ax[1].set_title("Barycentre path (o start, diamond end); red = tumour, dashed = margin limit"); ax[1].legend(fontsize=7, loc="lower right")
+    fig.savefig(f"{outdir}/barycentre_evolution.png", dpi=130, bbox_inches="tight"); plt.close(fig)
 
     for nm in names:
         maps = [h for h in arms[nm]["history"] if "map" in h]
@@ -1293,41 +1592,42 @@ def make_plots(pt, ranking, arms, outdir, ranking2=None, show_bary=False):
         ax[1].imshow(mp["thermal_conf"], origin="lower", extent=ext); ax[1].set_title("Thermal confidence")
         ax[2].imshow(mp["mwa_test_conf"], origin="lower", extent=ext); ax[2].set_title("MWA_TEST confidence")
         ax[3].imshow(mp["disagreement"], origin="lower", extent=ext, cmap="gray_r"); ax[3].set_title("Disagreement regions")
-        for a_ in ax: contours(a_)
+        for a_ in ax: outlines(a_)
         fig.savefig(f"{outdir}/treatment_state_map_{nm}.png", dpi=130, bbox_inches="tight"); plt.close(fig)
 
-    # control history (power fraction x duty per stage) for every controlled arm
     ctrl = [nm for nm in names if nm != "fixed" and not nm.endswith("_fixed")]
-    if ctrl:
-        fig, ax = plt.subplots(1, len(ctrl), figsize=(5.0 * len(ctrl), 3.4), squeeze=False)
+    if ctrl:                                                          # effective power (power fraction x duty) per stage
+        fig, ax = plt.subplots(1, len(ctrl), figsize=(4.6 * len(ctrl), 3.4), squeeze=False)
         for a_, nm in zip(ax[0], ctrl):
             hist = arms[nm]["history"]; st_ = [h["stage"] for h in hist]
             if "power_fracs" in hist[0]:
                 for i in range(len(hist[0]["power_fracs"])):
-                    a_.step(st_, [h["power_fracs"][i] * h["duties"][i] for h in hist], where="mid", label=f"needle {i+1}")
+                    a_.step(st_, [h["power_fracs"][i] * h["duties"][i] for h in hist], where="mid", label=f"needle {i + 1}", color=NEEDLE_COLOURS[i], lw=2)
             else:
-                a_.step(st_, [h["power_frac"] * h["duty"] for h in hist], where="mid", label="needle 1")
-            a_.set_ylim(-0.05, 1.05); a_.set_xlabel("stage"); a_.set_ylabel("effective power fraction (pf x duty)")
-            a_.set_title(nm, fontsize=9); a_.legend(fontsize=7)
+                a_.step(st_, [h["power_frac"] * h["duty"] for h in hist], where="mid", label="needle 1", color=NEEDLE_COLOURS[0], lw=2)
+            a_.set_ylim(-0.05, 1.05); a_.set_xlabel("stage"); a_.set_ylabel("effective power (pf x duty)")
+            a_.set_title(textwrap.fill(nm.replace("_", " "), 26), fontsize=8); a_.legend(fontsize=7)
         fig.savefig(f"{outdir}/control_history.png", dpi=130, bbox_inches="tight"); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(8, 4))
-    ax.barh([f"#{i+1} {c['id']} ({c['name']})" for i, c in enumerate(ranking)][::-1], [c["confirmed"] for c in ranking][::-1])
-    ax.set_xlabel("Confirmed objective"); ax.set_title("Top geometries after exact confirmation (needle #1)")
+    ax.barh([f"#{i + 1} {c['id']} ({c['name']})" for i, c in enumerate(ranking)][::-1], [c["confirmed"] for c in ranking][::-1])
+    ax.set_xlabel("Confirmed objective"); ax.set_title(f"Top single-needle plans (needle #1 used here: {pt.n1_id} {pt.n1_name}, mode '{pt.n1_name and ''}')".replace(", mode ''", ""))
     fig.savefig(f"{outdir}/probe_candidates.png", dpi=130, bbox_inches="tight"); plt.close(fig)
 
     if ranking2:
         best = ranking2[0]
-        fig, ax = plt.subplots(1, 2, figsize=(15, 5.5), gridspec_kw=dict(wspace=0.85))
-        im = ax[0].imshow(np.log10(best["Om_pred"] + 1e-3), origin="lower", extent=ext, cmap="inferno", vmin=-3, vmax=2)
-        ax[0].contour(X, Y, best["Om_pred"] >= 1, [.5], colors="w"); contours(ax[0])
-        ax[0].plot(*pt.xy_plan, "g+", ms=14, mew=2); ax[0].plot(*pt.xy_plan2, "gx", ms=12, mew=2)
-        mark_centres(ax[0], best["Om_pred"])
-        ttl = f"Planned 2-needle ablation (nominal model)\npower fractions {best['pf']}"
-        if show_bary: ttl += f"  barycentre offset {best['bary_offset']:.1f} mm"
-        ax[0].set_title(ttl)
-        fig.colorbar(im, ax=ax[0], label="log10 Ω", fraction=0.046, pad=0.04)
-        ax[1].barh([f"#{i+1} {c['id']} {c['name']} pf={c['pf']}" for i, c in enumerate(ranking2)][::-1],
+        fig, ax = plt.subplots(1, 2, figsize=(15, 5.8), gridspec_kw=dict(wspace=0.9))
+        ax[0].imshow(coverage_image(rg, best["Om_pred"]), origin="lower", extent=ext, cmap=cmap, vmin=0, vmax=5, interpolation="nearest")
+        outlines(ax[0], best["Om_pred"])
+        needles(ax[0], [np.array([pt.xy_plan]), np.array([pt.xy_plan2])])
+        bm = best["metrics"]
+        ax[0].text(0.02, 0.02, f"planned power fractions (N1, N2) = {best['pf']}\npredicted margin {bm['target_cov']:.0%} | tumour {bm['tumour_cov']:.0%}",
+                   transform=ax[0].transAxes, fontsize=8, va="bottom", bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="0.6", alpha=0.92))
+        ttl = "Planned 2-needle ablation (nominal model)"
+        if show_bary: ttl += f"\nbarycentre offset {best['bary_offset']:.1f} mm"
+        ax[0].set_title(ttl); ax[0].set_xticks([]); ax[0].set_yticks([])
+        ax[0].legend(handles=handles[:6], loc="upper left", fontsize=6.5, frameon=True)
+        ax[1].barh([f"#{i + 1} {c['id']} {c['name']} pf={c['pf']}" for i, c in enumerate(ranking2)][::-1],
                    [c["confirmed"] for c in ranking2][::-1])
         ax[1].set_xlabel("Joint objective (coverage / damage / energy / safety terms)")
         ax[1].set_title("Needle #2 candidates after virtual exploration + joint power tuning")
@@ -1343,6 +1643,9 @@ def cfg_from_args(a):
     cfg.min_needle_sep_mm = getattr(a, "min_sep", cfg.min_needle_sep_mm)
     cfg.n2_intro_s = getattr(a, "n2_intro", cfg.n2_intro_s)
     cfg.err_scale = getattr(a, "err_scale", cfg.err_scale)
+    if getattr(a, "n1_placement", None): cfg.n1_placement = a.n1_placement
+    cfg.n1_ecc_min_mm = getattr(a, "n1_ecc_min", cfg.n1_ecc_min_mm)
+    if getattr(a, "margin", None) is not None: cfg.margin_mm = a.margin
     if getattr(a, "power_levels", None):
         try: lv = sorted({float(x) for x in a.power_levels.split(",")})
         except ValueError: sys.exit("--power-levels must be a comma-separated list, e.g. 0,0.25,0.5,0.75,1")
@@ -1360,6 +1663,8 @@ def cfg_from_args(a):
           f"power={cfg.power_w:g} W{' per needle' if nd == 2 else ''}, time={cfg.t_end_s:g} s, needles={nd}")
     print(f"Controller: power levels={cfg.control_power_levels}, dwell={'on, duty ' + str(cfg.duty_levels) if cfg.allow_dwell else 'off'}"
           + (f", freeze_n1_power={cfg.freeze_n1_power}" if nd == 2 else ""))
+    print(f"Workflow: margin={cfg.margin_mm:g} mm (vessel ring excluded from the target), needle #1 placement={cfg.n1_placement}, "
+          f"lam_bary={cfg.lam_bary:g}, placement-error scale={cfg.err_scale:g}")
     return cfg
 
 
@@ -1369,8 +1674,8 @@ def add_common(p):
     p.add_argument("--power", type=float, default=20.0, help="antenna power [W] (per needle)")
     p.add_argument("--time", type=float, default=120.0, help="ablation time [s]")
     p.add_argument("--needles", type=int, default=1, choices=(1, 2), help="1 = single needle, 2 = sequential two-needle planning + control")
-    p.add_argument("--arms", default=None, help="comma-separated control arms (1 needle: fixed,settings,steer; "
-                   "2 needles: fixed,settings,settings_n1frozen,steer_n1frozen,steer and single_<arm>)")
+    p.add_argument("--arms", default=None, help="comma-separated control arms (1 needle: fixed,settings,suggested_repositioning; "
+                   "2 needles: fixed,settings,settings_n1frozen,suggested_repositioning_n1frozen,suggested_repositioning and single_<arm>)")
     p.add_argument("--power-levels", dest="power_levels", default=None, help="controller power fractions, e.g. 0,0.25,0.5,0.75,1")
     p.add_argument("--dwell", dest="dwell", action=argparse.BooleanOptionalAction, default=None, help="per-stage duty-cycle control (default: on)")
     p.add_argument("--freeze-n1-power", dest="freeze_n1_power", action=argparse.BooleanOptionalAction, default=None,
@@ -1379,22 +1684,30 @@ def add_common(p):
     p.add_argument("--min-sep", dest="min_sep", type=float, default=6.0, help="two-needle: minimum needle-to-needle distance [mm]")
     p.add_argument("--show-bary", dest="show_bary", action="store_true", help="debug: show barycentre markers / offsets")
     p.add_argument("--report-bary", dest="report_bary", action="store_true", help="include the barycentre offset among the reported endpoints (automatic with --arms configs)")
-    p.add_argument("--n2-intro", dest="n2_intro", type=float, default=30.0, help="n2_adaptive: time [s] at which needle #2 is introduced (or use n2_adaptive@S)")
+    p.add_argument("--n2-intro", dest="n2_intro", type=float, default=30.0, help="n2_repositioning: time [s] at which needle #2 is introduced (or use n2_repositioning@S)")
     p.add_argument("--err-scale", dest="err_scale", type=float, default=1.0, help="multiplier on all needle placement errors (robustness to navigation error)")
+    p.add_argument("--n1-placement", dest="n1_placement", default=None, choices=("planned", "random", "eccentric", "top"),
+                   help="needle #1 placement per simulation: planned = best single plan (frozen across patients' logic), random = alternative drawn per patient "
+                        "(default), eccentric = alternative forcing an off-centre first ablation, top = random among the top-k plans")
+    p.add_argument("--n1-ecc-min", dest="n1_ecc_min", type=float, default=4.0, help="eccentric mode: minimum predicted barycentre offset of the first ablation [mm]")
+    p.add_argument("--margin", type=float, default=None, help="desired ablation margin around the tumour [mm] (default 5)")
 
 
 def parse_arms(spec, needles):
-    """'configs' expands to the four needle configurations; 'n2_adaptive@S' sets the introduction time."""
+    """'configs' (alone or inside a list) expands to the four needle configurations; legacy names (steer, n2_adaptive, ...)
+    are accepted; 'n2_repositioning@S' / 'n2_random@S' set the introduction time in seconds."""
     valid = valid_arms(needles)
-    if spec and spec.strip() == "configs":
-        spec = ",".join(CONFIG_ARMS)
-    arms = []
+    toks = []
     for x in (spec.split(",") if spec else default_arms(needles)):
-        x = {"adaptive": "steer", "single_adaptive": "single_steer"}.get(x.strip(), x.strip())
+        x = x.strip()
+        toks += list(CONFIG_ARMS) if x == "configs" else [x]
+    arms = []
+    for x in toks:
+        x = canon_arm(x)
         base, at, val = x.partition("@")
-        try: ok = base in valid and (not at or (base == "n2_adaptive" and float(val) >= 0))
+        try: ok = base in valid and (not at or (base in STAGED_ARMS and float(val) >= 0))
         except ValueError: ok = False
-        if x and not ok: sys.exit(f"unknown arm '{x}' for --needles {needles}; valid: {valid} (n2_adaptive@<seconds> allowed)")
+        if x and not ok: sys.exit(f"unknown arm '{x}' for --needles {needles}; valid: {valid} (n2_repositioning@<seconds> allowed)")
         if x and x not in arms: arms.append(x)
     return arms
 
@@ -1403,17 +1716,18 @@ def parse_pairs(spec, arms):
     if spec:
         pairs = []
         for tok in spec.split(","):
-            try: A, B = [x.strip() for x in tok.split(":")]
-            except ValueError: sys.exit("--compare expects pairs like settings:steer,fixed:settings")
-            A, B = ({"adaptive": "steer"}.get(A, A), {"adaptive": "steer"}.get(B, B))
+            try: A, B = [canon_arm(x) for x in tok.split(":")]
+            except ValueError: sys.exit("--compare expects pairs like settings:suggested_repositioning,fixed:settings")
             if A not in arms or B not in arms: sys.exit(f"--compare arms must be among --arms {arms}")
             pairs.append((A, B))
         return pairs
-    if list(arms) == list(CONFIG_ARMS):                              # 1->2 (2nd needle), 2->3 (adaptive intro), 3->4 (flexibility)
-        return [(arms[i], arms[i + 1]) for i in range(len(arms) - 1)]
+    if all(c in arms for c in CONFIG_ARMS):                          # 1->2 (2nd needle), 2->3 (repositioning intro), 3->4 (flexibility)
+        pairs = [(CONFIG_ARMS[i], CONFIG_ARMS[i + 1]) for i in range(len(CONFIG_ARMS) - 1)]
+        if "n2_random" in arms: pairs.append(("n2_random", "n2_repositioning"))   # value of WHERE the 2nd needle goes
+        return pairs
     pairs = [(arms[0], b) for b in arms[1:]]
-    if "settings" in arms and "steer" in arms and ("settings", "steer") not in pairs:
-        pairs.append(("settings", "steer"))
+    if "settings" in arms and "suggested_repositioning" in arms and ("settings", "suggested_repositioning") not in pairs:
+        pairs.append(("settings", "suggested_repositioning"))
     return pairs
 
 
@@ -1423,16 +1737,18 @@ def _fmt_metrics(m, show_bary=False):
 
 
 def cmd_demo(a):
-    if a.arms and a.arms.strip() == "configs": a.needles = 2
+    if a.arms and "configs" in [x.strip() for x in a.arms.split(",")]: a.needles = 2
     cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles)
     o = run_trial_arms(a.seed, cfg, arms, a.needles, record=a.plots)
     pt, morph, r1, r2 = o["pt"], o["morph"], o["ranking"], o["ranking2"]
     print(f"Patient seed {a.seed}: tumour semi-axes ≈ {morph['semi_axes_mm'].round(1)} mm, "
-          f"major axis {morph['major_angle_deg']:.0f}°, circularity {morph['circularity']:.2f}")
-    print(f"Needle #1: {r1[0]['id']} ({r1[0]['name']}) at {pt.xy_plan.round(1)}; placement error {np.linalg.norm(pt.err_vec):.2f} mm, "
+          f"major axis {morph['major_angle_deg']:.0f}°, circularity {morph['circularity']:.2f}; "
+          f"objective asymmetry (tumour -> target centroid) = {pt.target_shift_mm:.1f} mm")
+    print(f"Needle #1 [{cfg.n1_placement}]: {pt.n1_id} ({pt.n1_name}) at {pt.xy_plan.round(1)}; predicted single-needle ablation barycentre "
+          f"{pt.n1_bary_pred:.1f} mm from the ideal centre; placement error {np.linalg.norm(pt.err_vec):.2f} mm, "
           f"AOA bias {pt.aoa_bias:+.1f}°, power cal x{pt.cal:.2f}")
     if a.needles == 2:
-        print(f"Needle #2: {r2[0]['id']} ({r2[0]['name']}) at {pt.xy_plan2.round(1)}; placement error {np.linalg.norm(pt.err_vec2):.2f} mm, "
+        print(f"Needle #2: {r2[0]['id']} ({pt.n2_name}) at {pt.xy_plan2.round(1)}; placement error {np.linalg.norm(pt.err_vec2):.2f} mm, "
               f"AOA bias {pt.aoa_bias2:+.1f}°, power cal x{pt.cal2:.2f}")
         print(f"Planned joint power fractions (needle 1, needle 2) = {pt.pf_plan}"
               + (f"; planned barycentre offset = {r2[0]['bary_offset']:.2f} mm" if a.show_bary else ""))
@@ -1443,7 +1759,7 @@ def cmd_demo(a):
             print(f"    needle #2 introduced at t = {q['stage'] * cfg.stage_s:g} s: {q['id']} ({q['name']}) at {np.round(q['xy'], 1)}, "
                   f"power fractions (n1, n2) = {q['pf']}")
     if a.plots:
-        make_plots(pt, r1, o["results"], a.out, ranking2=r2, show_bary=a.show_bary); print(f"\nPlots written to {a.out}/")
+        make_plots(pt, r1, o["results"], a.out, ranking2=r2, show_bary=a.show_bary, stage_s=cfg.stage_s); print(f"\nPlots written to {a.out}/")
 
 
 def cmd_analyze(a):
@@ -1456,30 +1772,102 @@ def cmd_analyze(a):
     print(json.dumps(quantify_vitals(pt.rg, pt.rg.tumour, pt.rg.vessel), indent=2))
 
 
-def cmd_mc(a):
-    preset = bool(a.arms and a.arms.strip() == "configs")
-    if preset: a.needles = 2
-    cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles); pairs = parse_pairs(a.compare, arms)
-    if (a.report_bary or preset) and BARY_ENDPOINT not in ENDPOINTS: ENDPOINTS.append(BARY_ENDPOINT)
-    if (a.report_efficiency or preset) and EFFICIENCY_ENDPOINT not in ENDPOINTS: ENDPOINTS.append(EFFICIENCY_ENDPOINT)
-    ni_pairs = parse_pairs(a.ni, arms) if a.ni else []
-    print(f"Arms: {', '.join(arms)}")
-    res = monte_carlo(a.n, a.jobs, cfg, needles=a.needles, arms=arms)
-    os.makedirs(a.out, exist_ok=True)
+def print_workflow(res, meta):
+    info = [r[2] for r in res if r[2]]
+    margin = meta.get("margin_mm", float("nan"))
+    area = np.median([i["tumour_area_mm2"] for i in info]) if info and "tumour_area_mm2" in info[0] else float("nan")
+    frac = np.median([i["target_eval_px"] / i["target_full_px"] for i in info]) if info and "target_eval_px" in info[0] else float("nan")
+    print("\n=== Clinical workflow modelled ===")
+    print(f" Step 1  Identify the lesion: tumour mask (median area {area:.0f} mm2; n = {len(res)} synthetic patients).")
+    print(f" Step 2  Define the desired margin: {margin:g} mm around the tumour (target_full = distance <= margin); the vessel ring is excluded,")
+    print(f"         giving target_eval (median {frac:.0%} of target_full) - the desired ablation is therefore ASYMMETRIC near the vessel.")
+    print(" Step 3  Adjust the parameters for the location and the constraints: needle #1 placement (varied per simulation), a 2nd needle")
+    print("         (introduced / repositioned), power and dwell; constraints = vessel, healthy tissue, non-target dose.")
+    print(" Question: to reach a margin-coverage objective (e.g. >= 95 %), WHICH parameters must change and at WHAT COST")
+    print("           (RF energy, healthy damage, non-target dose, vessel temperature)?  -> tables [A], [A'], [B]; placement check -> [C]")
+
+
+def analyze_results(res, arms, pairs, a, meta, out):
+    """Shared by 'montecarlo' and 'report': workflow header, arm means, paired comparisons, [A] objectives reached,
+    [A'] parameters changed, [B] cost of the gain, [C] placement analysis, optional non-inferiority / strata."""
+    os.makedirs(out, exist_ok=True); n = len(res)
+    m0 = res[0][1][arms[0]]
+    for flag, ep in ((a.report_bary, BARY_ENDPOINT), (a.report_bary, BARY_TARGET_ENDPOINT), (a.report_efficiency, EFFICIENCY_ENDPOINT)):
+        if (flag or meta.get("preset")) and ep[0] in m0 and ep not in ENDPOINTS: ENDPOINTS.append(ep)
+    print_workflow(res, meta)
     print_arm_means(res, arms)
     for A, B in pairs:
         rows = compare_arms(res, A, B)
-        print_table(rows, a.n, names=(A, B), title=f"{B} vs {A}")
-        with open(f"{a.out}/montecarlo_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
-    for A, B in ni_pairs:
+        print_table(rows, n, names=(A, B), title=f"{B} vs {A}")
+        with open(f"{out}/montecarlo_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
+    targets = [float(x) / 100 for x in a.targets.split(",")]
+    reach = print_reach(res, arms, targets)
+    with open(f"{out}/objectives_reached.json", "w") as f: json.dump(reach, f, indent=2, default=float)
+    print_parameter_changes(res, arms)
+    base = canon_arm(a.baseline) if a.baseline else ("fixed" if "fixed" in arms else arms[0])
+    if base not in arms: sys.exit(f"--baseline must be among the arms {arms}")
+    cost = cost_of_gain(res, arms, base)
+    print_cost_of_gain(cost, base)
+    with open(f"{out}/cost_of_gain.json", "w") as f: json.dump(cost, f, indent=2, default=float)
+    print_placement_analysis(res, arms, meta.get("lam_bary", float("nan")), meta.get("n1_placement", "unknown"))
+    for A, B in (parse_pairs(a.ni, arms) if a.ni else []):
         rows = noninferiority(res, A, B, a.ni_margin)
-        print_noninferiority(rows, A, B, a.n)
-        with open(f"{a.out}/noninferiority_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
+        print_noninferiority(rows, A, B, n)
+        with open(f"{out}/noninferiority_{A}_vs_{B}.json", "w") as f: json.dump(rows, f, indent=2, default=float)
     if a.stratify:
-        print_stratified(res, arms, pairs)
+        for by in (list(STRATA) if a.stratify == "all" else [x.strip() for x in a.stratify.split(",")]):
+            if by not in STRATA: sys.exit(f"--stratify values: {list(STRATA)} or all")
+            print_stratified(res, arms, pairs, by)
+
+
+def load_trials(path):
+    """Read a montecarlo_trials.json.  Legacy keys (arm_steer, arm_n2_adaptive, arm_steer_n1frozen, arm_adaptive, and the very old
+    fixed / adaptive layout) are mapped to the current arm names; new files are always written with the new names."""
+    raw = json.load(open(path)); res = []
+    for t in raw:
+        mets = {canon_arm(k[4:]): v for k, v in t.items() if k.startswith("arm_")}
+        if not mets:
+            mets = {canon_arm(k): t[k] for k in ("fixed", "adaptive") if k in t}
+        for m in mets.values():
+            if "target_cov_per_kJ" not in m and "rf_energy_J" in m:
+                m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)
+        res.append((t["seed"], mets, t.get("patient", {})))
+    return res
+
+
+def cmd_mc(a):
+    preset = bool(a.arms and "configs" in [x.strip() for x in a.arms.split(",")])
+    if preset: a.needles = 2
+    cfg = cfg_from_args(a); arms = parse_arms(a.arms, a.needles); pairs = parse_pairs(a.compare, arms)
+    print(f"Arms: {', '.join(arms)}")
+    res = monte_carlo(a.n, a.jobs, cfg, needles=a.needles, arms=arms)
+    os.makedirs(a.out, exist_ok=True)
+    meta = dict(preset=preset, needles=a.needles, arms=arms, n=a.n, lam_bary=cfg.lam_bary, n1_placement=cfg.n1_placement,
+                margin_mm=cfg.margin_mm, power_w=cfg.power_w, t_end_s=cfg.t_end_s, err_scale=cfg.err_scale, n2_intro_s=cfg.n2_intro_s,
+                min_needle_sep_mm=cfg.min_needle_sep_mm, control_power_levels=list(cfg.control_power_levels), allow_dwell=cfg.allow_dwell)
+    with open(f"{a.out}/run_meta.json", "w") as f: json.dump(meta, f, indent=2, default=float)
     with open(f"{a.out}/montecarlo_trials.json", "w") as f:
         json.dump([dict(seed=s_, patient=info, **{"arm_" + k: v for k, v in mm.items()}) for s_, mm, info in res],
                   f, indent=1, default=float)
+    analyze_results(res, arms, pairs, a, meta, a.out)
+    print(f"\nSaved to {a.out}/")
+
+
+def cmd_report(a):
+    """Re-analyse an existing montecarlo_trials.json (current or legacy layout) without re-simulating."""
+    res = load_trials(a.trials)
+    avail = list(res[0][1])
+    arms = [canon_arm(x) for x in a.arms.split(",")] if a.arms else avail
+    miss = [x for x in arms if x not in avail]
+    if miss: sys.exit(f"arms {miss} not in the file; available: {avail}")
+    meta = {}
+    mp = os.path.join(os.path.dirname(os.path.abspath(a.trials)), "run_meta.json")
+    if os.path.exists(mp): meta = json.load(open(mp))
+    meta.setdefault("margin_mm", a.margin if a.margin is not None else 5.0)
+    if a.margin is not None: meta["margin_mm"] = a.margin
+    pairs = parse_pairs(a.compare, arms)
+    print(f"Report from {a.trials}: n = {len(res)} patients, arms: {', '.join(arms)}")
+    analyze_results(res, arms, pairs, a, meta, a.out)
     print(f"\nSaved to {a.out}/")
 
 
@@ -1488,10 +1876,20 @@ if __name__ == "__main__":
     sp = ap.add_subparsers(dest="cmd", required=True)
     d = sp.add_parser("demo"); d.add_argument("--seed", type=int, default=29); d.add_argument("--plots", action="store_true"); d.add_argument("--out", default="mwa_test_out"); add_common(d); d.set_defaults(f=cmd_demo)
     m = sp.add_parser("montecarlo"); m.add_argument("--n", type=int, default=40); m.add_argument("--jobs", type=int, default=1); m.add_argument("--out", default="mwa_test_out")
-    m.add_argument("--ni", default=None, help="non-inferiority tests 'A:B' (is A non-inferior to B), comma-separated, e.g. n2_adaptive:steer")
+    m.add_argument("--ni", default=None, help="non-inferiority tests 'A:B' (is A non-inferior to B), comma-separated, e.g. n2_repositioning:suggested_repositioning")
     m.add_argument("--ni-margin", dest="ni_margin", type=float, default=0.05, help="non-inferiority margin on coverage / Dice (absolute; default 0.05)")
-    m.add_argument("--stratify", action="store_true", help="also report near / far-from-vessel strata")
+    m.add_argument("--stratify", nargs="?", const="vessel", default=None,
+                   help="two-strata analysis (median split); values: vessel, n1_bary, asymmetry (comma-separated) or all; default when given alone: vessel")
+    m.add_argument("--targets", default="80,90,95,99", help="margin-coverage objectives [%%] for table [A]")
+    m.add_argument("--baseline", default=None, help="baseline arm for the cost-of-gain table [B] (default: fixed)")
     m.add_argument("--report-efficiency", dest="report_efficiency", action="store_true", help="include target coverage per kJ among the endpoints (automatic with --arms configs)")
-    m.add_argument("--compare", default=None, help="matched-pair comparisons, e.g. settings:steer,fixed:settings (default: every arm vs the first, plus settings:steer)"); add_common(m); m.set_defaults(f=cmd_mc)
+    m.add_argument("--compare", default=None, help="matched-pair comparisons, e.g. settings:suggested_repositioning,fixed:settings (default: every arm vs the first, plus settings:suggested_repositioning)"); add_common(m); m.set_defaults(f=cmd_mc)
     n = sp.add_parser("analyze"); n.add_argument("--seed", type=int, default=1); add_common(n); n.set_defaults(f=cmd_analyze)
+    r = sp.add_parser("report", help="re-analyse a montecarlo_trials.json (also legacy files) without re-simulating")
+    r.add_argument("--trials", required=True); r.add_argument("--arms", default=None); r.add_argument("--compare", default=None)
+    r.add_argument("--targets", default="80,90,95,99"); r.add_argument("--baseline", default=None)
+    r.add_argument("--ni", default=None); r.add_argument("--ni-margin", dest="ni_margin", type=float, default=0.05)
+    r.add_argument("--stratify", nargs="?", const="vessel", default=None); r.add_argument("--margin", type=float, default=None)
+    r.add_argument("--report-bary", dest="report_bary", action="store_true"); r.add_argument("--report-efficiency", dest="report_efficiency", action="store_true")
+    r.add_argument("--out", default="mwa_test_report"); r.set_defaults(f=cmd_report)
     args = ap.parse_args(); args.f(args)
