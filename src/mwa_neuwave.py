@@ -467,6 +467,23 @@ def plot_neuwave_results(pt, cfg, results, outdir):
     fig.savefig(f"{outdir}/neuwave_damage_maps.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
 
+def _mc_single_patient(task):
+    s, organ, margin, err_scale, probe, needles, arms = task
+    cfg = base.Config(organ=organ, margin_mm=margin, err_scale=err_scale)
+    pt, _ = select_abacus_and_patient(s, cfg, probe, needles)
+    mets = {}
+    for nm in arms:
+        m = run_arm_neuwave_3d_ready(pt, cfg, nm, needles)["metrics"]
+        m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)
+        mets[nm] = m
+    info = dict(
+        min_tumour_vessel_mm=float(pt.rg.dist_vessel[pt.rg.tumour].min()),
+        tumour_area_mm2=float(pt.rg.tumour.sum()),
+        target_shift_mm=pt.target_shift_mm,
+        abacus=pt.abacus,
+    )
+    return (s, mets, info)
+
 def main():
     ap = argparse.ArgumentParser(description="Simulateur MWA NeuWave™")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -484,7 +501,8 @@ def main():
             p.add_argument("--seed", type=int, default=29)
             p.add_argument("--plots", action="store_true")
         else:
-            p.add_argument("--n", type=int, default=30)
+            p.add_argument("--n", type=int, default=50)
+            p.add_argument("--jobs", type=int, default=4, help="Parallel worker processes")
 
     args = ap.parse_args()
     arms = [x.strip() for x in args.arms.split(",") if x.strip()]
@@ -493,33 +511,31 @@ def main():
         cfg = base.Config(organ=args.organ, margin_mm=args.margin, err_scale=args.err_scale)
         pt, _ = select_abacus_and_patient(args.seed, cfg, args.probe, args.needles)
         ab = pt.abacus
-        print(f"=== NeuWave™ {ab['probe']} ({ab['gauge']}G) | Organe: {cfg.organ} | {args.needles} aig. | Marge: {cfg.margin_mm} mm ===")
-        print(f"Abaque initial sélectionné : {ab['power_w']:.0f} W pendant {ab['time_min']} min "
-              f"(zone attendue {ab['len_cm']}x{ab['diam_cm']} cm vs cible {ab['target_len_cm']}x{ab['target_diam_cm']} cm)")
+        print(f"=== NeuWave™ {ab['probe']} ({ab['gauge']}G) | Organ: {cfg.organ} | {args.needles} needle(s) | Margin: {cfg.margin_mm} mm ===")
+        print(f"Selected abacus: {ab['power_w']:.0f} W for {ab['time_min']} min "
+              f"(expected {ab['len_cm']}x{ab['diam_cm']} cm vs target {ab['target_len_cm']}x{ab['target_diam_cm']} cm)")
         results = {}
         for nm in arms:
             res = run_arm_neuwave_3d_ready(pt, cfg, nm, args.needles, record=args.plots)
             results[nm] = res
             m = res["metrics"]
-            print(f"[{nm:14s}] Tumeur={m['tumour_cov']:.1%} | Marge={m['target_cov']:.1%} | "
-                  f"Tmax_vaisseau={m['tmax_vessel']:.1f}°C | Settings={m['needle_settings']}")
+            print(f"[{nm:14s}] Tumour={m['tumour_cov']:.1%} | Margin={m['target_cov']:.1%} | "
+                  f"Vessel_Tmax={m['tmax_vessel']:.1f}°C | Settings={m['needle_settings']}")
         if args.plots:
             plot_neuwave_results(pt, cfg, results, args.out)
-            print(f"Figure enregistrée dans {args.out}/neuwave_damage_maps.png")
+            print(f"Figure saved to {args.out}/neuwave_damage_maps.png")
 
     elif args.cmd == "montecarlo":
-        res_mc = []
-        for s in range(1, args.n + 1):
-            cfg = base.Config(organ=args.organ, margin_mm=args.margin, err_scale=args.err_scale)
-            pt, _ = select_abacus_and_patient(s, cfg, args.probe, args.needles)
-            mets = {}
-            for nm in arms:
-                m = run_arm_neuwave_3d_ready(pt, cfg, nm, args.needles)["metrics"]
-                m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)
-                mets[nm] = m
-            info = dict(min_tumour_vessel_mm=float(pt.rg.dist_vessel[pt.rg.tumour].min()),
-                        tumour_area_mm2=float(pt.rg.tumour.sum()), target_shift_mm=pt.target_shift_mm)
-            res_mc.append((s, mets, info))
+        tasks = [
+            (s, args.organ, args.margin, args.err_scale, args.probe, args.needles, arms)
+            for s in range(1, args.n + 1)
+        ]
+        if args.jobs > 1:
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=args.jobs) as ex:
+                res_mc = list(ex.map(_mc_single_patient, tasks))
+        else:
+            res_mc = [_mc_single_patient(t) for t in tasks]
 
         os.makedirs(args.out, exist_ok=True)
         base.print_arm_means(res_mc, arms)
@@ -528,7 +544,8 @@ def main():
             base.print_table(rows, args.n, names=(arms[0], b), title=f"{b} vs {arms[0]}")
         with open(f"{args.out}/montecarlo_trials.json", "w") as f:
             json.dump([dict(seed=s, patient=inf, **{f"arm_{k}": v for k, v in mm.items()}) for s, mm, inf in res_mc], f, indent=2, default=float)
-        print(f"\nFichier compatible avec mwa_test.py écrit dans : {args.out}/montecarlo_trials.json")
+        print(f"\nSaved {args.n} paired trials ({args.needles} needles) to: {args.out}/montecarlo_trials.json")
 
 if __name__ == "__main__":
     main()
+
