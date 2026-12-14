@@ -163,7 +163,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     ab = pt.abacus
     power_base_w = float(ab["power_w"])
     t_end_s = float(ab["time_min"] * 60.0)
-    SLICE_SCALE = 0.15  # 2-D planar slice scaling (65W-140W 3D -> 2D bioheat model)
+    SLICE_SCALE = 0.045  # Calibré pour que 65W-140W 3D corresponde à un tir continu 10 min en 2D
 
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles)
     if mode == "fixed":
@@ -192,9 +192,13 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
         min_needle_sep_mm=4.0 if is_opt else 10.0,
-        control_power_levels=(0.0, 0.4, 0.6, 0.8, 1.0, 1.2) if is_opt else (1.0,),
-        duty_levels=(0.25, 0.5, 0.75, 1.0),
+        control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
+        duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
+        w_tumour=4.5,
+        w_margin=2.5,
+        w_healthy=1.5,
+        w_vessel=4.0,
     )
 
     pt.pf_plan = tuple([1.0] * needles)
@@ -235,7 +239,6 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         theta_cmd = [theta_cmd[i] + dths[i] for i in range(needles)]
         theta_act = [theta_cmd[i] + biases_eff[i] for i in range(needles)]
 
-        # Puissance réelle du générateur NeuWave (W) vs puissance déposée dans la coupe 2D
         P_true_gen = [power_base_w * cals_eff[i] * pfs[i] for i in range(needles)]
         P_true_2d = [p * SLICE_SCALE for p in P_true_gen]
         pats = base.stage_patterns(probes, theta_act, P_true_2d, duties, n_stage)
@@ -250,9 +253,10 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             tmax["domain"] = max(tmax["domain"], T.max())
 
         for i in range(needles):
-            dt_on = n_on[i] * base.DT
-            t_needle[i] += dt_on
-            e_needle[i] += P_true_gen[i] * dt_on
+            if P_true_gen[i] > 0:
+                dt_on = n_on[i] * base.DT
+                t_needle[i] += dt_on
+                e_needle[i] += P_true_gen[i] * dt_on
         energy += sum(P_true_gen[i] * n_on[i] * base.DT for i in range(needles))
         Om_th = MOm + dOm_th
 
