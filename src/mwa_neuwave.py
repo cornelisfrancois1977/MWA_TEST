@@ -191,14 +191,16 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         power_w=power_base_w * SLICE_SCALE,
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
+        horizon_steps=45,               # Longer look-ahead so heat conduction into the 5/10 mm margin is foreseen
         min_needle_sep_mm=4.0 if is_opt else 10.0,
         control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
         duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
-        w_tumour=4.5,
-        w_margin=2.5,
-        w_healthy=1.5,
-        w_vessel=4.0,
+        w_tumour=5.0,
+        w_margin=5.5,                   # Strong priority on covering the 5 or 10 mm safety margin
+        w_healthy=0.8,                  # Allow sufficient peri-tumoral heating to close the margin
+        w_vessel=5.0,                   # Strictly protect the vital structure (vessel)
+        w_energy=0.05,
     )
 
     pt.pf_plan = tuple([1.0] * needles)
