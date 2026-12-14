@@ -1,0 +1,119 @@
+name: MWA Clinical Image Calibration
+
+on:
+  workflow_dispatch:
+    inputs:
+      case_location:
+        description: 'GitHub folder path (e.g. cases/patient_01) OR Google Drive shared folder URL'
+        required: true
+        default: 'cases/patient_01'
+        type: string
+      probe:
+        description: 'NeuWave™ Probe used'
+        required: true
+        default: 'PR'
+        type: choice
+        options:
+          - PR
+          - PR_XT
+          - PRS_15
+          - PRS_35
+          - LK
+          - LK_XT
+          - LN
+          - SR
+      organ:
+        description: 'Target Organ'
+        required: true
+        default: 'liver'
+        type: choice
+        options:
+          - liver
+          - kidney
+          - lung
+      margin:
+        description: 'Target safety margin (5 or 10 mm)'
+        required: true
+        default: '5.0'
+        type: choice
+        options:
+          - '5.0'
+          - '10.0'
+      px_mm:
+        description: 'Image pixel spacing [mm/pixel]'
+        required: true
+        default: '1.0'
+        type: string
+      actual_power:
+        description: 'Actual generator power [W] (leave empty to use abacus default)'
+        required: false
+        default: ''
+        type: string
+      actual_time:
+        description: 'Actual ablation duration [min] (leave empty to use abacus default)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  calibrate-case:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt gdown
+
+      - name: Prepare Patient Masks (GitHub or Google Drive)
+        id: prep
+        run: |
+          LOC="${{ inputs.case_location }}"
+          if [[ "$LOC" == http* ]]; then
+            mkdir -p downloaded_case
+            gdown --folder "$LOC" -O downloaded_case --remaining-ok
+            CASE_DIR=$(find downloaded_case -type f -name "pre.*" -exec dirname {} \; | head -n 1)
+          else
+            CASE_DIR="$LOC"
+          fi
+          echo "case_dir=$CASE_DIR" >> $GITHUB_OUTPUT
+          ls -la "$CASE_DIR"
+
+      - name: Run Patient-Specific Calibration & Simulation
+        run: |
+          CASE_DIR="${{ steps.prep.outputs.case_dir }}"
+          PRE_FILE=$(ls "$CASE_DIR"/pre.* | head -n 1)
+          NEEDLES_FILE=$(ls "$CASE_DIR"/needles.* | head -n 1)
+          POST_FILE=$(ls "$CASE_DIR"/post.* | head -n 1)
+
+          EXTRA_ARGS=""
+          if [ -n "${{ inputs.actual_power }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --actual-power ${{ inputs.actual_power }}"
+          fi
+          if [ -n "${{ inputs.actual_time }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --actual-time ${{ inputs.actual_time }}"
+          fi
+
+          python src/mwa_clinical_calib.py \
+            --pre "$PRE_FILE" \
+            --needles-img "$NEEDLES_FILE" \
+            --post "$POST_FILE" \
+            --probe "${{ inputs.probe }}" \
+            --organ "${{ inputs.organ }}" \
+            --margin ${{ inputs.margin }} \
+            --px-mm ${{ inputs.px_mm }} \
+            $EXTRA_ARGS \
+            --out clinical_calib_out
+
+      - name: Upload Calibration & Comparison Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clinical-calib-${{ inputs.probe }}-margin${{ inputs.margin }}
+          path: clinical_calib_out/
