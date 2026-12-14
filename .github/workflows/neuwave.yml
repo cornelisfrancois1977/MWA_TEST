@@ -1,0 +1,109 @@
+name: MWA NeuWave™ Simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: 'Sonde NeuWave™ (PR/PR_XT/PRS_15 = 17G | PRS_35/LK/LK_XT/LN/SR = 15G)'
+        required: true
+        default: 'PR'
+        type: choice
+        options:
+          - PR
+          - PR_XT
+          - PRS_15
+          - PRS_35
+          - LK
+          - LK_XT
+          - LN
+          - SR
+      organ:
+        description: 'Organe cible'
+        required: true
+        default: 'liver'
+        type: choice
+        options:
+          - liver
+          - kidney
+          - lung
+      needles:
+        description: "Nombre d'aiguilles (1, 2 ou 3)"
+        required: true
+        default: '2'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+      margin:
+        description: 'Marge de sécurité hors structures à risque (5 ou 10 mm)'
+        required: true
+        default: '5.0'
+        type: choice
+        options:
+          - '5.0'
+          - '10.0'
+      arms:
+        description: 'Modes (fixed, random, opt_placement, opt_params, opt_both)'
+        required: true
+        default: 'fixed,random,opt_placement,opt_params,opt_both'
+        type: string
+      n_patients:
+        description: 'Nombre de patients Monte Carlo'
+        required: true
+        default: '20'
+        type: string
+      seed:
+        description: 'Seed pour la figure de démonstration'
+        required: true
+        default: '29'
+        type: string
+
+jobs:
+  run-neuwave:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy scipy matplotlib
+
+      - name: Run NeuWave Demo & Figures
+        run: |
+          python mwa_neuwave.py demo \
+            --probe "${{ inputs.probe }}" \
+            --organ "${{ inputs.organ }}" \
+            --needles ${{ inputs.needles }} \
+            --margin ${{ inputs.margin }} \
+            --arms "${{ inputs.arms }}" \
+            --seed ${{ inputs.seed }} \
+            --plots \
+            --out results_neuwave
+
+      - name: Run NeuWave Monte Carlo & CSV Summary
+        run: |
+          python mwa_neuwave.py montecarlo \
+            --probe "${{ inputs.probe }}" \
+            --organ "${{ inputs.organ }}" \
+            --needles ${{ inputs.needles }} \
+            --margin ${{ inputs.margin }} \
+            --arms "${{ inputs.arms }}" \
+            --n ${{ inputs.n_patients }} \
+            --out results_neuwave
+          python mwa_test.py export-summary \
+            --trials results_neuwave/montecarlo_trials.json \
+            --out results_neuwave/summary_csv
+
+      - name: Upload NeuWave Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: neuwave-${{ inputs.probe }}-${{ inputs.needles }}aig-marge${{ inputs.margin }}
+          path: results_neuwave/
