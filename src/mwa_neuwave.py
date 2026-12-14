@@ -282,7 +282,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         power_w=power_base_w * SLICE_SCALE,
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
-        horizon_steps=45,
+        horizon_steps=20,
         min_needle_sep_mm=8.0,
         control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
         duty_levels=(0.5, 0.75, 1.0),
@@ -318,7 +318,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
         if shutdown:
             pfs = [0.0] * needles
-        elif is_opt:
+        elif is_opt and (k % 2 == 0):   # <-- add 'and (k % 2 == 0)' here
             (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode
             )
