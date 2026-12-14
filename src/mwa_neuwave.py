@@ -188,12 +188,18 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
 
 
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode):
+    """
+    Reprend la logique de choose_action_multi de mwa_test.py :
+    - Laisse géométrique (allowed_d) pour empêcher l'aiguille de fuir hors de la tumeur
+    - Descente de coordonnées avec gestion de propriété des voxels non traités (owner)
+    - Respect des contraintes NeuWave (distance vaisseau et séparation inter-sondes)
+    """
     rg, nom = pt.rg, pt.nominal
     K = len(est_probes)
     can_move = mode in ("opt_placement", "opt_both")
     can_tune = mode in ("opt_params", "opt_both")
-    MIN_VESSEL_CLEARANCE_MM = 5.0
-    MIN_PROBE_SEP_MM = 8.0
+    MIN_VESSEL_CLEARANCE_MM = 4.0
+    MIN_PROBE_SEP_MM = cfg_run.min_needle_sep_mm
 
     unc = rg.target_eval & ((1.0 - np.exp(-MOm)) < 0.632)
     owner = np.argmin([np.hypot(base.X - p[0], base.Y - p[1]) for p in est_probes], axis=0)
@@ -206,59 +212,81 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         du = [a_[i][3] for i in range(K)]
         e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
         T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
-        d = 1.0 - np.exp(-Om)
-        J = (cfg_run.w_tumour * (1.0 - d[rg.tumour].mean())
-             + cfg_run.w_margin * (1.0 - d[rg.margin_ring].mean())
-             + cfg_run.w_healthy * d[rg.band].mean()
-             + cfg_run.w_vessel * d[rg.vessel_ring].mean()
-             + cfg_run.w_energy * e_frac)
-        if T[rg.vessel_ring].max() > 47.0 or Om[rg.nontarget].max() > cfg_run.nontarget_om_limit:
-            J += 8.0
-        return J, Om
+        # Utilise exactement _cost de mwa_test.py (seuil vaisseau 50°C, pénalité +5.0)
+        return base._cost(T, Om, rg, cfg_run, e_frac), Om
 
-    for i in range(K):
-        ep = est_probes[i]
-        shifts, dths = [np.zeros(2)], [0.0]
-        if can_move:
-            mine = unc & (owner == i)
-            if mine.sum() < 3:
-                mine = unc
-            if mine.sum() >= 3:
-                cu = np.array([base.X[mine].mean(), base.Y[mine].mean()])
-                dv = cu - ep
-                nrm = np.linalg.norm(dv)
-                if nrm > 1e-6:
-                    dv /= nrm
-                    shifts += [1.5 * dv, 3.0 * dv]
-                    tgt = np.degrees(np.arctan2(dv[1], dv[0]))
-                    dths.append(float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -25, 25)))
-            shifts += [np.array(v) for v in ([1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5])]
+    for _ in range(cfg_run.coord_sweeps):
+        for i in range(K):
+            ep = est_probes[i]
+            cur_d, _ = base._dist_at(rg, ep)
+            recovery = cur_d is None or cur_d > cfg_run.margin_mm
+            # Laisse géométrique de mwa_test.py : interdit de s'éloigner davantage de la tumeur
+            allowed_d = cfg_run.margin_mm if cur_d is None else max(cfg_run.margin_mm * 0.5, cur_d)
 
-        levels = tuple(cfg_run.control_power_levels) if can_tune else (float(pf_prev[i]),)
-        duties = tuple(cfg_run.duty_levels) if (can_tune and cfg_run.allow_dwell) else (1.0,)
+            shifts, dth_align = [np.zeros(2)], 0.0
+            if can_move:
+                mine = unc & (owner == i)
+                if mine.sum() < 3:
+                    mine = unc
+                if mine.sum() >= 3:
+                    cu = np.array([base.X[mine].mean(), base.Y[mine].mean()])
+                    dv = cu - ep
+                    nrm = np.linalg.norm(dv)
+                    if nrm > 1e-6:
+                        dv /= nrm
+                        shifts += [1.5 * dv, 3.0 * dv] + ([6.0 * dv] if recovery else [])
+                        tgt = np.degrees(np.arctan2(dv[1], dv[0]))
+                        dth_align = float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -25, 25))
+                shifts += [np.array(v) for v in ([1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5])]
 
-        best_i = (np.inf, acts[i])
-        for sh in shifts:
-            newp = ep + sh
-            ix = int(round((newp[0] - base.xs[0]) / base.DX_MM))
-            iy = int(round((newp[1] - base.xs[0]) / base.DX_MM))
-            if not (0 <= ix < base.N and 0 <= iy < base.N):
-                continue
-            if rg.dist_vessel[iy, ix] < MIN_VESSEL_CLEARANCE_MM:
-                continue
-            other_pos = [est_probes[j] + acts[j][0] for j in range(K) if j != i]
-            if any(np.linalg.norm(newp - op) < MIN_PROBE_SEP_MM for op in other_pos):
-                continue
+            levels = tuple(cfg_run.control_power_levels) if can_tune else (float(pf_prev[i]),)
+            dths = (0.0,) if dth_align == 0.0 else (0.0, dth_align)
+            others = [est_probes[j] + acts[j][0] for j in range(K) if j != i]
+            sep_cur = min(np.linalg.norm(ep - q) for q in others) if others else np.inf
 
-            for dth in dths:
+            best_i = (np.inf, acts[i])
+            for sh in shifts:
+                newp = ep + sh
+                if can_move:
+                    d_new, v_new = base._dist_at(rg, newp)
+                    # Vérifie que la sonde reste dans la grille, loin du vaisseau ET dans la laisse tumorale
+                    if d_new is None or v_new < MIN_VESSEL_CLEARANCE_MM or d_new > allowed_d:
+                        continue
+                    sep_new = min(np.linalg.norm(newp - q) for q in others) if others else np.inf
+                    if np.any(sh) and sep_new < MIN_PROBE_SEP_MM and sep_new < sep_cur:
+                        continue
+                    approach = cfg_run.w_approach * d_new / 10.0 if recovery else 0.0
+                else:
+                    approach = 0.0
+
+                for dth in dths:
+                    for pf in levels:
+                        trial = list(acts)
+                        trial[i] = (sh, dth, pf, 1.0)
+                        J, _ = eval_cost(trial)
+                        if np.isfinite(J) and (J + approach) < best_i[0]:
+                            best_i = (J + approach, (sh, dth, pf, 1.0))
+
+            # Raffinement du duty cycle (dwell) autour de la meilleure géométrie (comme dans mwa_test.py)
+            if can_tune and cfg_run.allow_dwell and best_i[1] is not None:
+                sh, dth, _pf, _du = best_i[1]
+                approach = 0.0
+                if can_move:
+                    d_new, _ = base._dist_at(rg, ep + sh)
+                    approach = cfg_run.w_approach * d_new / 10.0 if (recovery and d_new is not None) else 0.0
                 for pf in levels:
-                    for du in (duties if pf > 0 else (1.0,)):
+                    if pf <= 0:
+                        continue
+                    for du in cfg_run.duty_levels:
+                        if du >= 1.0:
+                            continue
                         trial = list(acts)
                         trial[i] = (sh, dth, pf, du)
                         J, _ = eval_cost(trial)
-                        if J < best_i[0]:
-                            best_i = (J, (sh, dth, pf, du))
-        acts[i] = best_i[1]
+                        if np.isfinite(J) and (J + approach) < best_i[0]:
+                            best_i = (J + approach, (sh, dth, pf, du))
+
+            acts[i] = best_i[1]
 
     _, Om_pred = eval_cost(acts)
     return ([a[0] for a in acts], [a[1] for a in acts], [a[2] for a in acts], [a[3] for a in acts]), Om_pred
@@ -273,25 +301,23 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles)
     probes = [p.copy() for p in init_pts]
     theta_cmd = list(init_ths)
-    cals_eff = [1.0] * needles if mode == "fixed" else list(pt.cals[:needles])
-    biases_eff = [0.0] * needles if mode == "fixed" else list(pt.aoa_biases[:needles])
 
+    # CORRECTION ÉQUITÉ : même calibration et biais d'angle pour TOUS les bras (y compris fixed)
+    cals_eff = list(pt.cals[:needles])
+    biases_eff = list(pt.aoa_biases[:needles])
+
+    # CORRECTION POIDS : reprend les poids équilibrés de mwa_test.py (w_tumour=3.0, w_margin=1.5, w_vessel=4.0, vessel_T_limit=50.0)
     cfg_run = base.Config(
         organ=cfg.organ,
         gauge=ab["gauge"],
         power_w=power_base_w * SLICE_SCALE,
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
-        horizon_steps=20,
+        horizon_steps=15,
         min_needle_sep_mm=8.0,
         control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
         duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
-        w_tumour=6.5,
-        w_margin=5.5,
-        w_healthy=0.8,
-        w_vessel=5.5,
-        w_energy=0.05,
     )
 
     pt.pf_plan = tuple([1.0] * needles)
@@ -350,12 +376,12 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             tmax["domain"] = max(tmax["domain"], T.max())
 
         for i in range(needles):
-            if P_true_gen[i] > 0:
-                dt_on = n_on[i] * base.DT
-                t_needle[i] += dt_on
-                e_needle[i] += P_true_gen[i] * dt_on
-        energy += sum(P_true_gen[i] * n_on[i] * base.DT for i in range(needles))
-        Om_th = MOm + dOm_th
+            if np.any(shifts[i]):
+                cand_p = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
+                d_new, v_new = base._dist_at(rg, cand_p)
+                if d_new is not None and v_new >= 4.0:
+                    probes[i] = cand_p
+
 
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties), energy_J=energy)
         if is_opt:
