@@ -62,9 +62,9 @@ def _read_mask_2d(path: str, px_mm: float, is_binary: bool = False) -> np.ndarra
     return out
 
 
-def extract_needles_from_mask(needle_mask: np.ndarray) -> tuple[list[np.ndarray], list[float]]:
-    """Extracts needle center coordinates (x, y) in mm and shaft orientation angles (deg) from a 2D mask."""
-    # Support either explicit labels (1, 2, 3) or connected components of a binary mask
+def extract_needles_from_mask(needle_mask: np.ndarray) -> tuple[list[np.ndarray], list[float], list[str]]:
+    """Extracts needle center coordinates (x, y) in mm, orientation angles (deg),
+    and geometry type ('cross-sectional point' vs 'in-plane shaft') from a 2D mask."""
     unique_vals = [v for v in np.unique(needle_mask) if v > 0]
     if len(unique_vals) > 1:
         components = [(needle_mask == v) for v in sorted(unique_vals)]
@@ -73,24 +73,26 @@ def extract_needles_from_mask(needle_mask: np.ndarray) -> tuple[list[np.ndarray]
         components = [(labeled == i) for i in range(1, n_comp + 1)]
 
     if not components:
-        raise ValueError("No segmented needles found in --needles-img.")
+        raise ValueError("No segmented needles found in needles mask.")
 
-    probes, thetas = [], []
-    # Sort components left-to-right / bottom-to-top for consistent N1, N2, N3 ordering
+    probes, thetas, modes = [], [], []
     components.sort(key=lambda m: (float(base.Y[m].mean()), float(base.X[m].mean())))
     for comp in components[:3]:
         pts = np.c_[base.X[comp], base.Y[comp]]
         center = pts.mean(axis=0)
-        if len(pts) >= 2:
+        is_point = True
+        angle_deg = 0.0
+        if len(pts) >= 4:
             cov = (pts - center).T @ (pts - center) / len(pts)
-            _, vecs = np.linalg.eigh(cov)
-            angle_deg = float(np.degrees(np.arctan2(vecs[1, 1], vecs[0, 1])))
-        else:
-            angle_deg = 0.0
+            eigvals, vecs = np.linalg.eigh(cov)
+            # Aspect ratio > 2.5 indicates an elongated shaft; otherwise treat as cross-sectional point
+            if eigvals[1] / max(eigvals[0], 1e-6) > 2.5:
+                is_point = False
+                angle_deg = float(np.degrees(np.arctan2(vecs[1, 1], vecs[0, 1])))
         probes.append(center)
         thetas.append(angle_deg)
-    return probes, thetas
-
+        modes.append("cross-sectional point" if is_point else "in-plane shaft")
+    return probes, thetas, modes
 
 def build_patient_from_images(pre_path: str, needles_path: str, post_path: str,
                               cfg: base.Config, probe_type: str, px_mm: float = 1.0):
@@ -101,8 +103,8 @@ def build_patient_from_images(pre_path: str, needles_path: str, post_path: str,
         raise ValueError("Pre-ablation image must contain tumour pixels (label 1).")
 
     needle_mask = _read_mask_2d(needles_path, px_mm, is_binary=False)
-    obs_probes, obs_thetas = extract_needles_from_mask(needle_mask)
-    needles = len(obs_probes)
+    obs_probes, obs_thetas, obs_modes = extract_needles_from_mask(needle_mask)
+    pt.obs_modes = obs_modes
 
     post_mask = _read_mask_2d(post_path, px_mm, is_binary=True) > 0
 
@@ -313,20 +315,86 @@ def _find_case_dirs(root_dir: str) -> list[str]:
     return sorted(found)
 
 
+def generate_dummy_cases(out_root: str):
+    """Generates two ready-to-upload sample patient folders (with & without vessels, point & shaft needles)."""
+    import matplotlib.image as mpimg
+    os.makedirs(out_root, exist_ok=True)
+    yy, xx = np.mgrid[0:128, 0:128]
+    cx, cy = 64, 64
+
+    # Case 1: Tumor + Blue Vessel + 2 Cross-Sectional Point Needles + metadata.json
+    c1 = os.path.join(out_root, "Patient_01_vessel")
+    os.makedirs(c1, exist_ok=True)
+    pre1 = np.zeros((128, 128, 3), dtype=np.uint8)
+    tum1 = ((xx - cx) / 14.0) ** 2 + ((yy - cy) / 20.0) ** 2 <= 1.0
+    ves1 = ((xx - (cx - 22)) / 5.0) ** 2 + ((yy - cy) / 26.0) ** 2 <= 1.0
+    pre1[tum1] = [220, 40, 40]      # Red = Tumour
+    pre1[ves1] = [20, 60, 230]      # Blue = Vessel
+    mpimg.imsave(os.path.join(c1, "pre.png"), pre1)
+
+    ndl1 = np.zeros((128, 128), dtype=np.uint8)
+    ndl1[cy - 10:cy - 7, cx - 1:cx + 2] = 255   # Cross-sectional point needle N1
+    ndl1[cy + 8:cy + 11, cx - 1:cx + 2] = 255   # Cross-sectional point needle N2
+    mpimg.imsave(os.path.join(c1, "needles.png"), ndl1, cmap="gray")
+
+    post1 = (((xx - (cx + 2)) / 21.0) ** 2 + ((yy - cy) / 27.0) ** 2 <= 1.0).astype(np.uint8) * 255
+    mpimg.imsave(os.path.join(c1, "post.png"), post1, cmap="gray")
+
+    with open(os.path.join(c1, "metadata.json"), "w") as f:
+        json.dump({"probe": "PR", "organ": "liver", "margin": 5.0, "px_mm": 0.5, "actual_power": 65, "actual_time": 10}, f, indent=2)
+
+    # Case 2: Tumor WITHOUT Vessel + 1 In-Plane Shaft Needle + metadata.json
+    c2 = os.path.join(out_root, "Patient_02_no_vessel")
+    os.makedirs(c2, exist_ok=True)
+    pre2 = np.zeros((128, 128), dtype=np.uint8)
+    tum2 = ((xx - cx) / 16.0) ** 2 + ((yy - cy) / 14.0) ** 2 <= 1.0
+    pre2[tum2] = [220, 40, 40]
+    mpimg.imsave(os.path.join(c2, "pre.png"), pre2)
+
+    ndl2 = np.zeros((128, 128), dtype=np.uint8)
+    ndl2[cy - 1:cy + 2, cx - 18:cx + 18] = 255  # Horizontal in-plane shaft needle
+    mpimg.imsave(os.path.join(c2, "needles.png"), ndl2, cmap="gray")
+
+    post2 = (((xx - cx) / 24.0) ** 2 + ((yy - cy) / 22.0) ** 2 <= 1.0).astype(np.uint8) * 255
+    mpimg.imsave(os.path.join(c2, "post.png"), post2, cmap="gray")
+
+    with open(os.path.join(c2, "metadata.json"), "w") as f:
+        json.dump({"probe": "LK", "organ": "liver", "margin": 5.0, "px_mm": 0.5, "actual_power": 140, "actual_time": 6}, f, indent=2)
+
+    print(f"Dummy test folders generated in '{out_root}/' (Patient_01_vessel & Patient_02_no_vessel).")
+
 def _process_single_case(case_dir: str, args, out_dir: str) -> dict:
-    """Runs calibration + digital twin comparison for one segmented patient directory."""
+    """Runs calibration + digital twin comparison for one segmented patient directory,
+    honoring optional per-patient metadata.json overrides."""
     case_name = os.path.basename(os.path.normpath(case_dir))
     pre_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("pre.")])[0]
     needles_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("needles.")])[0]
     post_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("post.")])[0]
 
-    cfg = base.Config(organ=args.organ, margin_mm=args.margin)
-    pt = build_patient_from_images(pre_file, needles_file, post_file, cfg, args.probe, px_mm=args.px_mm)
+    # Load optional per-patient metadata.json overrides
+    meta = {}
+    meta_path = os.path.join(case_dir, "metadata.json")
+    if os.path.isfile(meta_path):
+        with open(meta_path) as f:
+            meta = json.load(f)
+
+    probe_use = meta.get("probe", args.probe)
+    organ_use = meta.get("organ", args.organ)
+    margin_use = float(meta.get("margin", args.margin))
+    px_mm_use = float(meta.get("px_mm", args.px_mm))
+    p_override = meta.get("actual_power", args.actual_power)
+    t_override = meta.get("actual_time", args.actual_time)
+
+    cfg = base.Config(organ=organ_use, margin_mm=margin_use)
+    pt = build_patient_from_images(pre_file, needles_file, post_file, cfg, probe_use, px_mm=px_mm_use)
     needles = len(pt.obs_probes)
-    p_clin = args.actual_power if args.actual_power is not None else pt.abacus["power_w"]
-    t_clin = args.actual_time if args.actual_time is not None else pt.abacus["time_min"]
+    p_clin = float(p_override) if p_override is not None else pt.abacus["power_w"]
+    t_clin = float(t_override) if t_override is not None else pt.abacus["time_min"]
 
     print(f"\n=== Case: {case_name} | {pt.abacus['probe']} ({pt.abacus['gauge']}G) | {needles} needle(s) | Vessel: {pt.geom['has_vessel']} ===")
+    for i, (xy, th, md) in enumerate(zip(pt.obs_probes, pt.obs_thetas, getattr(pt, "obs_modes", ["unknown"] * needles))):
+        print(f"  Needle N{i+1} [{md}]: center=({xy[0]:.1f}, {xy[1]:.1f}) mm, angle={th:.1f} deg")
+
     results = {}
     results["clinical_actual"] = evaluate_ground_truth(pt, p_clin, t_clin)
     cal_scale, cal_res = calibrate_patient_model(pt, cfg, p_clin, t_clin)
@@ -361,10 +429,10 @@ def _process_single_case(case_dir: str, args, out_dir: str) -> dict:
         arms={k: v["metrics"] for k, v in results.items()},
     )
 
-
 def main():
     import csv
     ap = argparse.ArgumentParser(description="Patient-Specific & Batch MWA Calibration from 2D Segmented Masks")
+    ap.add_argument("--make-dummy", default=None, help="Generate dummy test cases in this folder and exit")
     ap.add_argument("--batch-dir", default=None, help="Root folder containing one or multiple patient case folders")
     ap.add_argument("--pre", default=None, help="Single-case pre-ablation segmented mask")
     ap.add_argument("--needles-img", default=None, help="Single-case segmented needles mask")
@@ -378,6 +446,10 @@ def main():
     ap.add_argument("--sim-arms", default="fixed,opt_placement,opt_params,opt_both")
     ap.add_argument("--out", default="clinical_calib_out")
     args = ap.parse_args()
+
+    if args.make_dummy:
+        generate_dummy_cases(args.make_dummy)
+        return
 
     os.makedirs(args.out, exist_ok=True)
     cohort_records = []
@@ -395,9 +467,8 @@ def main():
         tmp_dir = os.path.dirname(os.path.abspath(args.pre))
         cohort_records.append(_process_single_case(tmp_dir, args, args.out))
     else:
-        raise ValueError("Provide either --batch-dir OR all three of --pre, --needles-img, --post.")
+        raise ValueError("Provide --make-dummy, --batch-dir, OR all three of --pre, --needles-img, --post.")
 
-    # Export cohort-wide CSV & JSON summary across all calibrated patients
     with open(f"{args.out}/cohort_summary.json", "w") as f:
         json.dump(cohort_records, f, indent=2, default=float)
 
@@ -427,7 +498,6 @@ def main():
             writer.writeheader()
             writer.writerows(csv_rows)
         print(f"\nCohort summary saved to {args.out}/cohort_summary.csv ({len(cohort_records)} case(s))")
-
 
 if __name__ == "__main__":
     main()
