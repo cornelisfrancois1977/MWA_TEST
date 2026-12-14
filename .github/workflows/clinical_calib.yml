@@ -3,9 +3,17 @@ name: MWA Clinical Image Calibration (Single or Batch)
 on:
   workflow_dispatch:
     inputs:
-      case_location:
-        description: 'GitHub folder (e.g. cases or cases/patient_01) OR Google Drive shared folder URL'
+      source_mode:
+        description: 'Data source (gdrive_secret uses GDRIVE_CASES_URL secret)'
         required: true
+        default: 'gdrive_secret'
+        type: choice
+        options:
+          - gdrive_secret
+          - github_folder
+      github_folder:
+        description: 'GitHub folder path (only used if source_mode = github_folder)'
+        required: false
         default: 'cases'
         type: string
       probe:
@@ -72,16 +80,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt gdown
 
-      - name: Fetch Masks (GitHub or Google Drive)
+      - name: Fetch Masks (Google Drive Secret or GitHub Folder)
         id: prep
+        env:
+          GDRIVE_URL: ${{ secrets.GDRIVE_CASES_URL }}
         run: |
-          LOC="${{ inputs.case_location }}"
-          if [[ "$LOC" == http* ]]; then
+          if [ "${{ inputs.source_mode }}" == "gdrive_secret" ]; then
+            if [ -z "$GDRIVE_URL" ]; then
+              echo "Error: GDRIVE_CASES_URL secret is empty or not set."
+              exit 1
+            fi
             mkdir -p downloaded_cases
-            gdown --folder "$LOC" -O downloaded_cases --remaining-ok
+            gdown --folder "$GDRIVE_URL" -O downloaded_cases --remaining-ok
             echo "target_dir=downloaded_cases" >> $GITHUB_OUTPUT
           else
-            echo "target_dir=$LOC" >> $GITHUB_OUTPUT
+            echo "target_dir=${{ inputs.github_folder }}" >> $GITHUB_OUTPUT
           fi
 
       - name: Run Single or Batch Calibration & Simulation
