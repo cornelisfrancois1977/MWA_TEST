@@ -1,23 +1,64 @@
 # Save as .github/workflows/mwa.yml
+# Analyses a montecarlo_trials.json that is committed in the repository (no simulation).
 name: mwa-analysis
 on:
   workflow_dispatch:
+    inputs:
+      trials:
+        description: "Path of montecarlo_trials.json in the repo (empty = first one found)"
+        type: string
+        default: ""
+      focus_arm:
+        description: "Arm used to select the figure case (e.g. suggested_repositioning, secondary_introduced)"
+        type: string
+        default: "suggested_repositioning"
+      baseline_arm:
+        description: "Baseline arm for the significance of the selected arm"
+        type: string
+        default: "fixed"
+      cov_threshold:
+        description: "Tumour-coverage threshold of the selection rule"
+        type: string
+        default: "1.0"
+      injury:
+        description: "Injury metric minimised among the eligible cases"
+        type: choice
+        default: healthy_dmg
+        options: [healthy_dmg, vessel_dmg, max_nontarget_om, tmax_healthy, tmax_vessel]
   push:
-    paths: ["mwa_test.py", "**/montecarlo_trials.json"]
+    paths: ["mwa_test.py", "src/mwa_test.py", "**/montecarlo_trials.json"]
 
 jobs:
-  run:
+  analysis:
     runs-on: ubuntu-latest
+    env:
+      TRIALS_IN: ${{ inputs.trials }}
+      FOCUS: ${{ inputs.focus_arm || 'suggested_repositioning' }}
+      BASELINE: ${{ inputs.baseline_arm || 'fixed' }}
+      COVTHR: ${{ inputs.cov_threshold || '1.0' }}
+      INJURY: ${{ inputs.injury || 'healthy_dmg' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - run: pip install numpy scipy matplotlib
-      # Option A: simulate from scratch (then analysis uses the file just produced)
-      # - run: python mwa_test.py montecarlo --n 40 --jobs 2 --needles 2 --out results
-      # Option B: analyse the trials file committed in the repo (adjust path)
-      - run: python mwa_test.py armsummary --trials montecarlo_trials.json --out arm_summary
-      - run: python mwa_test.py selectcase --trials montecarlo_trials.json --focus-arm suggested_repositioning_n1frozen --cov-threshold 1.0 --injury healthy_dmg --out figure_case
+      - name: Locate the script and the trials file
+        run: |
+          SCRIPT=$(git ls-files | grep -E '(^|/)mwa_test\.py$' | head -1)
+          TRIALS="$TRIALS_IN"
+          if [ -z "$TRIALS" ]; then TRIALS=$(git ls-files | grep -E 'montecarlo_trials\.json$' | head -1); fi
+          if [ -z "$SCRIPT" ]; then echo "::error::mwa_test.py is not committed in this repository"; git ls-files | head -50; exit 1; fi
+          if [ -z "$TRIALS" ]; then echo "::error::no montecarlo_trials.json committed - commit one (output of the montecarlo command) or give its path"; exit 1; fi
+          echo "Script: $SCRIPT   Trials: $TRIALS"
+          echo "SCRIPT=$SCRIPT" >> "$GITHUB_ENV"; echo "TRIALS=$TRIALS" >> "$GITHUB_ENV"
+      # Option A (instead of option B): simulate from scratch
+      # - run: python "$SCRIPT" montecarlo --n 40 --jobs 2 --needles 2 --arms copilot --out results
+      - name: Per-arm summary and significance tables
+        run: python "$SCRIPT" export-summary --trials "$TRIALS" --out arm_summary
+      - name: Select the representative case for the figure
+        run: |
+          python "$SCRIPT" select-case --trials "$TRIALS" --focus-arm "$FOCUS" --baseline-arm "$BASELINE" \
+            --cov-threshold "$COVTHR" --injury "$INJURY" --out figure_case
       - uses: actions/upload-artifact@v4
         with:
           name: mwa-results
