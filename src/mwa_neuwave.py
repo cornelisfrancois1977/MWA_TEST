@@ -11,13 +11,18 @@ Corrections appliquées :
   [C4] energy_left_frac passé à choose_action_neuwave_opt, gate sur pf > 0.
   [C5] hold_pf(i) restauré.
   [E]  plot : flèche insertion -> pose finale.
+  [R]  anti-permutation / anti-dérive des aiguilles opt_placement / opt_both (voir OPT_REG) :
+       zone de confiance autour du point d'insertion, pénalité de déplacement (L2), pénalité de
+       rotation collective (Procrustes), rejet des trajectoires qui se croisent, distance
+       minimale au vaisseau (jamais plus près que min(5 mm, distance actuelle)),
+       barrière thermique douce sur le vaisseau (dès 40 °C). Remplace [C1] (2 mm) et
+       le garde d'exécution v_new >= 4.0.
   [D]  abaques (fusion édition DeepSeek) : sonde PRS_35 (15G) ajoutée, PRS_15 rein et LK foie mis à jour.
 
 Non modifié (signalé) :
   - duty_levels = (0.5, 0.75, 1.0).
   - pt.pf_plan = 1.0 (restaurer exigerait plan_two_probes).
   - opt_placement non désactivé.
-  - check d'exécution v_new >= 4.0 : NON aligné sur MIN_VESSEL_CLEARANCE_MM=2.0 (à décider).
 """
 from __future__ import annotations
 import argparse, json, os
@@ -31,6 +36,28 @@ NEUWAVE_GAUGE_OD_MM = {
     15: 1.83,   # PRS_35, LK, LK_XT, LN, SR
 }
 base.GAUGE_OD_MM = NEUWAVE_GAUGE_OD_MM
+# Régularisation de l'optimiseur (opt_placement / opt_both) : évite les déplacements inutiles,
+# les permutations d'aiguilles identiques et la dérive vers le vaisseau.
+OPT_REG = dict(
+    max_disp_mm=5.0,            # zone de confiance autour du point d'insertion
+    max_disp_recovery_mm=8.0,   # idem si l'aiguille est hors cible (mode "recovery")
+    lam_dist=0.05,              # pénalité [points d'objectif / mm] sur ||p_final - p_init||
+    lam_rot=1.0,                # pénalité sur la rotation collective (sin(theta) de Procrustes, N >= 2)
+    min_vessel_clear_mm=5.0,    # distance mini au vaisseau (jamais plus près que min(5 mm, distance actuelle))
+    t_soft_C=40.0,              # début de la barrière thermique douce sur le vaisseau
+    lam_T=1.0,                  # poids de la barrière : lam_T * ((Tv - t_soft)/(T_limit - t_soft))**2
+    exec_min_vessel_mm=4.0,     # garde d'exécution (bruit inclus)
+)
+
+
+def _seg_intersect(a, b, c, d) -> bool:
+    """True si les segments [a,b] et [c,d] se croisent strictement (2-D)."""
+    def orient(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
 # Abaques officiels : (n_probes, time_min, power_W, length_cm, diameter_cm)
 NEUWAVE_PROBES = {
     "PR": {
@@ -203,17 +230,20 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
     return pts, ths
   
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
-                              pf_prev, duty_prev, mode, energy_left_frac=1.0):
+                              pf_prev, duty_prev, mode, energy_left_frac=1.0, init_pts=None):
     """
     Reprend la logique de choose_action_multi de mwa_test.py.
     [C1] MIN_VESSEL_CLEARANCE_MM = 2.0   [C2] allowed_d = max(margin, cur_d)
     [C3] rotation ±30°   [C4] energy_left_frac : gate sur pf > 0   [C5] hold_pf(i)
+    [R]  régularisation OPT_REG (init_pts = points d'insertion) : zone de confiance, pénalités
+         déplacement/rotation, anti-croisement, distance vaisseau, barrière thermique.
     """
     rg, nom = pt.rg, pt.nominal
     K = len(est_probes)
     can_move = mode in ("opt_placement", "opt_both")
     can_tune = mode in ("opt_params", "opt_both")
-    MIN_VESSEL_CLEARANCE_MM = 2.0          # [C1]
+    MIN_VESSEL_CLEARANCE_MM = OPT_REG["min_vessel_clear_mm"]          # [R]
+    init = [np.asarray(q, float) for q in (init_pts if init_pts is not None else est_probes)]
     MIN_PROBE_SEP_MM = cfg_run.min_needle_sep_mm
 
     unc = rg.target_eval & ((1.0 - np.exp(-MOm)) < 0.632)
@@ -238,14 +268,39 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         du = [a_[i][3] for i in range(K)]
         e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
         T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
-        return base._cost(T, Om, rg, cfg_run, e_frac), Om
+        J = base._cost(T, Om, rg, cfg_run, e_frac)
+        Tv = float(T[rg.vessel_ring].max())                              # [R] barrière thermique douce
+        t_soft = OPT_REG["t_soft_C"]
+        if Tv > t_soft:
+            J += OPT_REG["lam_T"] * ((Tv - t_soft) / max(cfg_run.vessel_T_limit - t_soft, 1e-6)) ** 2
+        return J, Om
+
+    def reg_cost(i, sh):
+        """[R] pénalité de déplacement (L2) + rotation collective (Procrustes) si l'aiguille i prend le décalage sh."""
+        fin = [est_probes[j] + (sh if j == i else acts[j][0]) for j in range(K)]
+        pen = OPT_REG["lam_dist"] * sum(float(np.linalg.norm(fin[j] - init[j])) for j in range(K))
+        if K >= 2:
+            ci, cf = np.mean(init, axis=0), np.mean(fin, axis=0)
+            cross = sum((init[j][0] - ci[0]) * (fin[j][1] - cf[1]) - (init[j][1] - ci[1]) * (fin[j][0] - cf[0])
+                        for j in range(K))
+            denom = sum(float(np.sum((init[j] - ci) ** 2)) for j in range(K)) + 1e-9
+            pen += OPT_REG["lam_rot"] * abs(cross) / denom
+        return pen
+
+    def crosses(i, newp):
+        """[R] True si le segment init_i -> newp croise celui d'une autre aiguille (init_j -> pose proposée)."""
+        return any(_seg_intersect(init[i], newp, init[j], est_probes[j] + acts[j][0])
+                   for j in range(K) if j != i)
 
     for _ in range(cfg_run.coord_sweeps):
         for i in range(K):
             ep = est_probes[i]
-            cur_d, _ = base._dist_at(rg, ep)
+            cur_d, v_cur = base._dist_at(rg, ep)
+            v_cur = 0.0 if v_cur is None else float(v_cur)
             recovery = cur_d is None or cur_d > cfg_run.margin_mm
             allowed_d = cfg_run.margin_mm if cur_d is None else max(cfg_run.margin_mm, cur_d)   # [C2]
+            max_disp = OPT_REG["max_disp_recovery_mm"] if recovery else OPT_REG["max_disp_mm"]     # [R]
+            disp_cur = float(np.linalg.norm(ep - init[i]))
 
             shifts, dth_align = [np.zeros(2)], 0.0
             if can_move:
@@ -277,12 +332,24 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                 newp = ep + sh
                 if can_move:
                     d_new, v_new = base._dist_at(rg, newp)
-                    if d_new is None or v_new < MIN_VESSEL_CLEARANCE_MM or d_new > allowed_d:
+                    if d_new is None or d_new > allowed_d:
                         continue
+                    if np.any(sh):
+                        # [R] jamais plus près du vaisseau que min(5 mm, distance actuelle)
+                        if v_new < min(MIN_VESSEL_CLEARANCE_MM, v_cur) - 1e-9:
+                            continue
+                        # [R] zone de confiance autour de l'insertion (on autorise de revenir vers l'insertion)
+                        disp_new = float(np.linalg.norm(newp - init[i]))
+                        if disp_new > max_disp and disp_new > disp_cur:
+                            continue
+                        # [R] pas de croisement de trajectoires (=> pas d'échange N1/N2)
+                        if crosses(i, newp):
+                            continue
                     sep_new = min(np.linalg.norm(newp - q) for q in others) if others else np.inf
                     if np.any(sh) and sep_new < MIN_PROBE_SEP_MM and sep_new < sep_cur:
                         continue
                     approach = cfg_run.w_approach * d_new / 10.0 if recovery else 0.0
+                    approach += reg_cost(i, sh)                          # [R]
                 else:
                     approach = 0.0
 
@@ -302,6 +369,7 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                 if can_move:
                     d_new, _ = base._dist_at(rg, ep + sh)
                     approach = cfg_run.w_approach * d_new / 10.0 if (recovery and d_new is not None) else 0.0
+                    approach += reg_cost(i, sh)                          # [R]
                 for pf in levels:
                     if pf <= 0:
                         continue
@@ -378,7 +446,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             energy_left_frac = (budget - energy) / budget if budget > 0 else 0.0
             (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
-                pf_prev, duty_prev, mode, energy_left_frac
+                pf_prev, duty_prev, mode, energy_left_frac, init_pts=init_pts
             )
             pf_prev, duty_prev = list(pfs), list(duties)
 
@@ -386,8 +454,12 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             if np.any(shifts[i]):
                 cand_p = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
                 d_new, v_new = base._dist_at(rg, cand_p)
-                # NOTE : v_new >= 4.0 conservé (NON aligné sur MIN_VESSEL_CLEARANCE_MM=2.0).
-                if d_new is not None and v_new >= 4.0:
+                _, v_old = base._dist_at(rg, probes[i])
+                v_old = 0.0 if v_old is None else float(v_old)
+                # [R] garde d'exécution : pas plus près du vaisseau que min(4 mm, distance actuelle),
+                #     et jamais hors du rayon de confiance (+1 mm de marge pour le bruit d'exécution)
+                in_tr = np.linalg.norm(cand_p - init_pts[i]) <= OPT_REG["max_disp_recovery_mm"] + 1.0
+                if d_new is not None and v_new >= min(OPT_REG["exec_min_vessel_mm"], v_old) and in_tr:
                     probes[i] = cand_p
         path_mm += sum(float(np.linalg.norm(v)) for v in shifts)
         ang_deg += sum(abs(float(v)) for v in dths)
