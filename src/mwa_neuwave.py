@@ -123,9 +123,11 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
                    c - 0.5 * r_tri * u_maj - 0.5 * sep * u_min]
         return pts, [th0] * needles
 
-    # Mode RANDOM : N1 aléatoire, N2 & N3 contraints par abaque (10 à 20 mm de N1, loin du vaisseau)
+    # Mode RANDOM : N1 aléatoire (peut être à < 10 mm du vaisseau, hors lumière vasculaire >= 1.5 mm)
+    # N2 & N3 contraints par l'abaque (10 à 20 mm de N1) et autorisés à < 10 mm du vaisseau
     rng = np.random.default_rng(75_000 + pt.seed)
-    valid = np.argwhere(pt.rg.target_eval & (pt.rg.dist_vessel >= cfg.min_vessel_dist_mm))
+    min_v_rand = 1.5  # autorise un placement proche du vaisseau (< 10 mm) sans le perforer
+    valid = np.argwhere((pt.rg.dist_tumour <= cfg.margin_mm) & (pt.rg.dist_vessel >= min_v_rand))
     idx1 = valid[rng.integers(len(valid))]
     p1 = np.array([base.xs[idx1[1]], base.xs[idx1[0]]])
     th1 = th0 + rng.uniform(-20, 20)
@@ -141,7 +143,7 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
             iy = int(round((cand[1] - base.xs[0]) / base.DX_MM))
             if not (0 <= ix < base.N and 0 <= iy < base.N):
                 continue
-            if pt.rg.dist_vessel[iy, ix] < cfg.min_vessel_dist_mm:
+            if pt.rg.dist_vessel[iy, ix] < min_v_rand:
                 continue
             if any(np.linalg.norm(cand - q) < 10.0 for q in pts):
                 continue
@@ -155,14 +157,15 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
             ths.append(th1)
     return pts, ths
 
+
 def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False):
     is_opt = mode.startswith("opt_")
     ab = pt.abacus
     power_base_w = float(ab["power_w"])
     t_end_s = float(ab["time_min"] * 60.0)
+    SLICE_SCALE = 0.15  # 2-D planar slice scaling (65W-140W 3D -> 2D bioheat model)
 
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles)
-    # Le mode FIXED est le témoin abaque pur (sans erreur de placement) ; les autres modes ont l'erreur réelle
     if mode == "fixed":
         probes = [p.copy() for p in init_pts]
         theta_cmd = list(init_ths)
@@ -182,11 +185,10 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     elif mode == "opt_both":
         ctl = base.Controls(allow_shift=True, allow_power=True, allow_dwell=True)
 
-    # Configuration locale explicite avec les vraies valeurs de l'abaque (corrige le bug 1W)
     cfg_run = base.Config(
         organ=cfg.organ,
         gauge=ab["gauge"],
-        power_w=power_base_w,
+        power_w=power_base_w * SLICE_SCALE,
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
         min_needle_sep_mm=4.0 if is_opt else 10.0,
@@ -233,8 +235,10 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         theta_cmd = [theta_cmd[i] + dths[i] for i in range(needles)]
         theta_act = [theta_cmd[i] + biases_eff[i] for i in range(needles)]
 
-        P_true = [power_base_w * cals_eff[i] * pfs[i] for i in range(needles)]
-        pats = base.stage_patterns(probes, theta_act, P_true, duties, n_stage)
+        # Puissance réelle du générateur NeuWave (W) vs puissance déposée dans la coupe 2D
+        P_true_gen = [power_base_w * cals_eff[i] * pfs[i] for i in range(needles)]
+        P_true_2d = [p * SLICE_SCALE for p in P_true_gen]
+        pats = base.stage_patterns(probes, theta_act, P_true_2d, duties, n_stage)
         n_on = [int(round(d * n_stage)) for d in duties]
         dOm_th, Tm = np.zeros((base.N, base.N)), None
         for jj in range(n_stage):
@@ -248,15 +252,17 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         for i in range(needles):
             dt_on = n_on[i] * base.DT
             t_needle[i] += dt_on
-            e_needle[i] += P_true[i] * dt_on
-        energy += sum(P_true[i] * n_on[i] * base.DT for i in range(needles))
+            e_needle[i] += P_true_gen[i] * dt_on
+        energy += sum(P_true_gen[i] * n_on[i] * base.DT for i in range(needles))
         Om_th = MOm + dOm_th
 
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties), energy_J=energy)
         if ctl is not None:
             ep = [probes[i] + rng.normal(0, cfg_run.pos_sigma_mm, 2) for i in range(needles)]
             eth = [theta_act[i] + rng.normal(0, cfg_run.theta_sigma_deg) for i in range(needles)]
-            Te, Oe = base.advance_multi(MT, MOm, nom, ep, eth, [power_base_w * pfs[i] for i in range(needles)], n_stage, gain, duties, n_stage)
+            Te, Oe = base.advance_multi(
+                MT, MOm, nom, ep, eth, [power_base_w * SLICE_SCALE * pfs[i] for i in range(needles)], n_stage, gain, duties, n_stage
+            )
             dmin = np.min([np.hypot(base.X - q[0], base.Y - q[1]) for q in ep], axis=0)
             ann = (dmin > 3) & (dmin < 9) & ~rg.vessel
             dm, de = (Tm - MT)[ann].mean(), (Te - MT)[ann].mean()
@@ -287,17 +293,12 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
     met = base.evaluate(Om, rg)
     met.update(
-        rf_energy_J=energy,
-        budget_J=budget,
-        tmax_vessel=float(tmax["vessel"]),
-        tmax_healthy=float(tmax["healthy"]),
-        tmax_domain=float(tmax["domain"]),
-        max_om_domain=float(Om.max()),
-        shutdown=shutdown,
+        rf_energy_J=energy, budget_J=budget, tmax_vessel=float(tmax["vessel"]),
+        tmax_healthy=float(tmax["healthy"]), tmax_domain=float(tmax["domain"]),
+        max_om_domain=float(Om.max()), shutdown=shutdown,
         bary_offset_mm=base.bary_offset(Om, rg),
         bary_offset_target_mm=base.bary_offset(Om, rg, ref="target"),
-        shift_mm_total=path_mm,
-        angle_change_deg_total=ang_deg,
+        shift_mm_total=path_mm, angle_change_deg_total=ang_deg,
         needle_settings=needle_settings
     )
     return dict(metrics=met, T=T, Om=Om, history=hist, trajectories=[np.array(t) for t in traj])
