@@ -15,8 +15,10 @@ Corrections appliquées :
        zone de confiance autour du point d'insertion, pénalité de déplacement (L2), pénalité de
        rotation collective (Procrustes), rejet des trajectoires qui se croisent, distance
        minimale au vaisseau (jamais plus près que min(5 mm, distance actuelle)),
-       barrière thermique douce sur le vaisseau (dès 40 °C). Remplace [C1] (2 mm) et
+       barrière thermique douce sur le vaisseau (dès 43 °C). Remplace [C1] (2 mm) et
        le garde d'exécution v_new >= 4.0.
+  [S]  plancher de couverture de la marge (opt_*) : pénalité quadratique si la couverture prédite
+       de target_eval (Om >= 1) est < 95 %, plancher monté progressivement en fin de traitement.
   [D]  abaques (fusion édition DeepSeek) : sonde PRS_35 (15G) ajoutée, PRS_15 rein et LK foie mis à jour.
 
 Non modifié (signalé) :
@@ -44,7 +46,10 @@ OPT_REG = dict(
     lam_dist=0.05,              # pénalité [points d'objectif / mm] sur ||p_final - p_init||
     lam_rot=1.0,                # pénalité sur la rotation collective (sin(theta) de Procrustes, N >= 2)
     min_vessel_clear_mm=5.0,    # distance mini au vaisseau (jamais plus près que min(5 mm, distance actuelle))
-    t_soft_C=40.0,              # début de la barrière thermique douce sur le vaisseau
+    t_soft_C=43.0,              # début de la barrière thermique douce sur le vaisseau
+    margin_floor=0.95,          # [S] couverture minimale visée de target_eval (marge incluse)
+    lam_cov=40.0,               # [S] pénalité lam_cov * (plancher - couverture prédite)**2
+    floor_ramp=(0.4, 0.9),      # [S] plancher nul avant 40 % du temps de traitement, plein à 90 %
     lam_T=1.0,                  # poids de la barrière : lam_T * ((Tv - t_soft)/(T_limit - t_soft))**2
     exec_min_vessel_mm=4.0,     # garde d'exécution (bruit inclus)
 )
@@ -230,7 +235,7 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
     return pts, ths
   
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
-                              pf_prev, duty_prev, mode, energy_left_frac=1.0, init_pts=None):
+                              pf_prev, duty_prev, mode, energy_left_frac=1.0, init_pts=None, t_now_s=0.0):
     """
     Reprend la logique de choose_action_multi de mwa_test.py.
     [C1] MIN_VESSEL_CLEARANCE_MM = 2.0   [C2] allowed_d = max(margin, cur_d)
@@ -273,6 +278,14 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         t_soft = OPT_REG["t_soft_C"]
         if Tv > t_soft:
             J += OPT_REG["lam_T"] * ((Tv - t_soft) / max(cfg_run.vessel_T_limit - t_soft, 1e-6)) ** 2
+        # [S] plancher de couverture : un déficit de marge coûte beaucoup plus qu'un léger excès sain
+        r0, r1 = OPT_REG["floor_ramp"]
+        t_h = t_now_s + cfg_run.horizon_steps * base.DT
+        floor = OPT_REG["margin_floor"] * float(np.clip((t_h / cfg_run.t_end_s - r0) / (r1 - r0), 0.0, 1.0))
+        if floor > 0.0:
+            cov = float((Om[rg.target_eval] >= 1.0).mean())
+            if cov < floor:
+                J += OPT_REG["lam_cov"] * (floor - cov) ** 2
         return J, Om
 
     def reg_cost(i, sh):
@@ -446,7 +459,8 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             energy_left_frac = (budget - energy) / budget if budget > 0 else 0.0
             (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
-                pf_prev, duty_prev, mode, energy_left_frac, init_pts=init_pts
+                pf_prev, duty_prev, mode, energy_left_frac, init_pts=init_pts,
+                t_now_s=k * cfg_run.stage_s
             )
             pf_prev, duty_prev = list(pfs), list(duties)
 
