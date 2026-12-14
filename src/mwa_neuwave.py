@@ -67,6 +67,8 @@ NEUWAVE_PROBES = {
         "kidney": [(1, 6, 140, 5.4, 3.3), (1, 8, 140, 5.7, 3.5), (1, 10, 140, 6.0, 3.7)],
     },
 }
+
+
 def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, needles: int):
     spec = NEUWAVE_PROBES[probe_type]
     if cfg.organ not in spec["organs"]:
@@ -101,6 +103,7 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
         max_spacing_mm=spec["max_spacing_mm"], opt_spacing_mm=spec["opt_spacing_mm"]
     )
     return pt, morph
+
 
 def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
     """
@@ -186,7 +189,6 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
 
     return pts, ths
 
-
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode):
     """
     Reprend la logique de choose_action_multi de mwa_test.py :
@@ -212,7 +214,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         du = [a_[i][3] for i in range(K)]
         e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
         T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
-        # Utilise exactement _cost de mwa_test.py (seuil vaisseau 50°C, pénalité +5.0)
         return base._cost(T, Om, rg, cfg_run, e_frac), Om
 
     for _ in range(cfg_run.coord_sweeps):
@@ -220,7 +221,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
             ep = est_probes[i]
             cur_d, _ = base._dist_at(rg, ep)
             recovery = cur_d is None or cur_d > cfg_run.margin_mm
-            # Laisse géométrique de mwa_test.py : interdit de s'éloigner davantage de la tumeur
             allowed_d = cfg_run.margin_mm if cur_d is None else max(cfg_run.margin_mm * 0.5, cur_d)
 
             shifts, dth_align = [np.zeros(2)], 0.0
@@ -249,7 +249,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                 newp = ep + sh
                 if can_move:
                     d_new, v_new = base._dist_at(rg, newp)
-                    # Vérifie que la sonde reste dans la grille, loin du vaisseau ET dans la laisse tumorale
                     if d_new is None or v_new < MIN_VESSEL_CLEARANCE_MM or d_new > allowed_d:
                         continue
                     sep_new = min(np.linalg.norm(newp - q) for q in others) if others else np.inf
@@ -267,7 +266,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                         if np.isfinite(J) and (J + approach) < best_i[0]:
                             best_i = (J + approach, (sh, dth, pf, 1.0))
 
-            # Raffinement du duty cycle (dwell) autour de la meilleure géométrie (comme dans mwa_test.py)
             if can_tune and cfg_run.allow_dwell and best_i[1] is not None:
                 sh, dth, _pf, _du = best_i[1]
                 approach = 0.0
@@ -302,11 +300,9 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     probes = [p.copy() for p in init_pts]
     theta_cmd = list(init_ths)
 
-    # CORRECTION ÉQUITÉ : même calibration et biais d'angle pour TOUS les bras (y compris fixed)
     cals_eff = list(pt.cals[:needles])
     biases_eff = list(pt.aoa_biases[:needles])
 
-    # CORRECTION POIDS : reprend les poids équilibrés de mwa_test.py (w_tumour=3.0, w_margin=1.5, w_vessel=4.0, vessel_T_limit=50.0)
     cfg_run = base.Config(
         organ=cfg.organ,
         gauge=ab["gauge"],
@@ -344,7 +340,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
         if shutdown:
             pfs = [0.0] * needles
-        elif is_opt and (k % 2 == 0):   # <-- add 'and (k % 2 == 0)' here
+        elif is_opt and (k % 2 == 0):
             (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode
             )
@@ -353,9 +349,8 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         for i in range(needles):
             if np.any(shifts[i]):
                 cand_p = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
-                ix = int(np.clip(round((cand_p[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
-                iy = int(np.clip(round((cand_p[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
-                if rg.dist_vessel[iy, ix] >= 5.0:
+                d_new, v_new = base._dist_at(rg, cand_p)
+                if d_new is not None and v_new >= 4.0:
                     probes[i] = cand_p
         path_mm += sum(float(np.linalg.norm(v)) for v in shifts)
         ang_deg += sum(abs(float(v)) for v in dths)
@@ -376,12 +371,12 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             tmax["domain"] = max(tmax["domain"], T.max())
 
         for i in range(needles):
-            if np.any(shifts[i]):
-                cand_p = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
-                d_new, v_new = base._dist_at(rg, cand_p)
-                if d_new is not None and v_new >= 4.0:
-                    probes[i] = cand_p
-
+            if P_true_gen[i] > 0:
+                dt_on = n_on[i] * base.DT
+                t_needle[i] += dt_on
+                e_needle[i] += P_true_gen[i] * dt_on
+        energy += sum(P_true_gen[i] * n_on[i] * base.DT for i in range(needles))
+        Om_th = MOm + dOm_th
 
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties), energy_J=energy)
         if is_opt:
@@ -397,7 +392,8 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
                 gain = float(np.clip(gain * np.clip(dm / de, .5, 2.0) ** 0.5, 0.5, 2.0))
             MT, MOm, c_th, c_em = base.fuse(Tm, Om_th, Te, Oe, ep, rg)
         else:
-            MOm = Om_th; MT = Tm
+            MOm = Om_th
+            MT = Tm
 
         if Om_th[rg.nontarget].max() > cfg_run.interlock_om and not shutdown:
             shutdown = True
@@ -493,6 +489,7 @@ def plot_neuwave_results(pt, cfg, results, outdir):
     fig.savefig(f"{outdir}/neuwave_damage_maps.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
 
+
 def _mc_single_patient(task):
     s, organ, margin, err_scale, probe, needles, arms = task
     cfg = base.Config(organ=organ, margin_mm=margin, err_scale=err_scale)
@@ -510,6 +507,7 @@ def _mc_single_patient(task):
         abacus=ab_clean,
     )
     return (s, mets, info)
+
 
 def main():
     ap = argparse.ArgumentParser(description="Simulateur MWA NeuWave™")
@@ -573,6 +571,6 @@ def main():
             json.dump([dict(seed=s, patient=inf, **{f"arm_{k}": v for k, v in mm.items()}) for s, mm, inf in res_mc], f, indent=2, default=float)
         print(f"\nSaved {args.n} paired trials ({args.needles} needles) to: {args.out}/montecarlo_trials.json")
 
+
 if __name__ == "__main__":
     main()
-
