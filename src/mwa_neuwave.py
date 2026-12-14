@@ -75,6 +75,8 @@ NEUWAVE_PROBES = {
         "kidney": [(1, 6, 140, 5.4, 3.3), (1, 8, 140, 5.7, 3.5), (1, 10, 140, 6.0, 3.7)],
     },
 }
+
+
 def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, needles: int):
     spec = NEUWAVE_PROBES[probe_type]
     if cfg.organ not in spec["organs"]:
@@ -109,7 +111,8 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
         max_spacing_mm=spec["max_spacing_mm"], opt_spacing_mm=spec["opt_spacing_mm"]
     )
     return pt, morph
-    def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
+  
+def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
     """
     - N1 identique dans toutes les configurations.
     - 'fixed'  : N2 (et N3) le long du grand axe (espacement abaque 15-20 mm).
@@ -191,7 +194,8 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
             ths.append(th0)
 
     return pts, ths
-    def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
+  
+def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
                               pf_prev, duty_prev, mode, energy_left_frac=1.0):
     """
     Reprend la logique de choose_action_multi de mwa_test.py.
@@ -521,6 +525,7 @@ def plot_neuwave_results(pt, cfg, results, outdir):
     fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=7.5, frameon=False)
     fig.savefig(f"{outdir}/neuwave_damage_maps.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
+  
 def _mc_single_patient(task):
     s, organ, margin, err_scale, probe, needles, arms = task
     cfg = base.Config(organ=organ, margin_mm=margin, err_scale=err_scale)
