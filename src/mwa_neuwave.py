@@ -476,11 +476,12 @@ def _mc_single_patient(task):
         m = run_arm_neuwave_3d_ready(pt, cfg, nm, needles)["metrics"]
         m["target_cov_per_kJ"] = m["target_cov"] / max(m["rf_energy_J"] / 1000.0, 1e-9)
         mets[nm] = m
+    ab_clean = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in pt.abacus.items()}
     info = dict(
         min_tumour_vessel_mm=float(pt.rg.dist_vessel[pt.rg.tumour].min()),
         tumour_area_mm2=float(pt.rg.tumour.sum()),
         target_shift_mm=pt.target_shift_mm,
-        abacus=pt.abacus,
+        abacus=ab_clean,
     )
     return (s, mets, info)
 
