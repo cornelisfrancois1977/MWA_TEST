@@ -74,11 +74,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy scipy matplotlib
+          pip install -r requirements.txt
 
       - name: Run NeuWave Demo & Figures
         run: |
-          python mwa_neuwave.py demo \
+          python src/mwa_neuwave.py demo \
             --probe "${{ inputs.probe }}" \
             --organ "${{ inputs.organ }}" \
             --needles ${{ inputs.needles }} \
@@ -90,7 +90,7 @@ jobs:
 
       - name: Run NeuWave Monte Carlo & CSV Summary
         run: |
-          python mwa_neuwave.py montecarlo \
+          python src/mwa_neuwave.py montecarlo \
             --probe "${{ inputs.probe }}" \
             --organ "${{ inputs.organ }}" \
             --needles ${{ inputs.needles }} \
@@ -98,7 +98,7 @@ jobs:
             --arms "${{ inputs.arms }}" \
             --n ${{ inputs.n_patients }} \
             --out results_neuwave
-          python mwa_test.py export-summary \
+          python src/mwa_test.py export-summary \
             --trials results_neuwave/montecarlo_trials.json \
             --out results_neuwave/summary_csv
 
