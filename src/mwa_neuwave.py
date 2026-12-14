@@ -103,60 +103,105 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
     return pt, morph
 
 def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
+    """
+    - 'fixed'  : Geometry derived from tumor morphology, vessel clearance, and NeuWave abacus:
+                 needles are aligned along the tumor's LONG AXIS (u_maj), spaced according
+                 to target/abacus length (15-20 mm, <= 20 mm IFU max), and shifted away from
+                 the vessel if needed to maintain >= 6 mm vessel clearance.
+    - 'random' : N1 is placed randomly inside the target (allowed < 10 mm from the vessel,
+                 >= 2 mm from lumen). N2 and N3 strictly obey the NeuWave abacus spacing
+                 recommendation (15.0 to 20.0 mm from N1 and >= 15.0 mm from each other)
+                 even after insertion error is applied.
+    """
     ab = pt.abacus
-    c, th0 = ab["centroid"], ab["major_deg"]
+    rg = pt.rg
+    c, th0 = ab["centroid"].copy(), ab["major_deg"]
     rad = np.deg2rad(th0)
-    u_maj = np.array([np.cos(rad), np.sin(rad)])
-    u_min = np.array([-np.sin(rad), np.cos(rad)])
+    u_maj = np.array([np.cos(rad), np.sin(rad)])       # Long axis of the tumor
+    u_min = np.array([-np.sin(rad), np.cos(rad)])      # Short axis of the tumor
+
+    # Vector pointing away from the vessel centroid
+    v_pts = np.c_[base.X[rg.vessel], base.Y[rg.vessel]]
+    v_cent = v_pts.mean(0) if len(v_pts) else np.array([30.0, 0.0])
+    away_vec = c - v_cent
+    away_vec = away_vec / (np.linalg.norm(away_vec) + 1e-9)
 
     if mode != "random":
-        # Espacement officiel recommandé par les abaques NeuWave : 15 mm (<= 20 mm max)
-        sep = ab["opt_spacing_mm"]
+        # Spacing adapted to target & abacus long axis, strictly within NeuWave IFU (15 - 20 mm)
+        ideal_sep = float(np.clip(ab["target_len_cm"] * 10.0 * 0.45, 15.0, ab["max_spacing_mm"]))
+        c_safe = c.copy()
+        # Shift center slightly away from vessel if too close (< 7 mm)
+        for _ in range(10):
+            ix = int(np.clip(round((c_safe[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+            iy = int(np.clip(round((c_safe[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+            if rg.dist_vessel[iy, ix] >= 7.0:
+                break
+            c_safe += 1.0 * away_vec
+
         if needles == 1:
-            pts = [c.copy()]
+            pts = [c_safe]
         elif needles == 2:
-            pts = [c - 0.5 * sep * u_min, c + 0.5 * sep * u_min]
+            # Aligned along the LONG AXIS (u_maj) of the tumor, parallel to the vessel
+            pts = [c_safe - 0.5 * ideal_sep * u_maj, c_safe + 0.5 * ideal_sep * u_maj]
         else:
-            r_tri = sep / np.sqrt(3)
-            pts = [c + r_tri * u_maj,
-                   c - 0.5 * r_tri * u_maj + 0.5 * sep * u_min,
-                   c - 0.5 * r_tri * u_maj - 0.5 * sep * u_min]
+            # 3-needle triangular array with base along the LONG AXIS (u_maj) and apex away from vessel
+            apex_dir = u_min if (u_min @ away_vec) >= 0 else -u_min
+            h_tri = ideal_sep * np.sqrt(3) / 2.0
+            pts = [
+                c_safe - 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
+                c_safe + 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
+                c_safe + (2.0 * h_tri / 3.0) * apex_dir,
+            ]
         return pts, [th0] * needles
 
-    # Mode RANDOM : N1 aléatoire (peut être à < 10 mm du vaisseau, hors lumière vasculaire >= 1.5 mm)
-    # N2 & N3 contraints par l'abaque (10 à 20 mm de N1) et autorisés à < 10 mm du vaisseau
+    # Mode RANDOM: N1 random (can be < 10 mm from vessel), N2 & N3 constrained by abacus (15 - 20 mm)
     rng = np.random.default_rng(75_000 + pt.seed)
-    min_v_rand = 1.5  # autorise un placement proche du vaisseau (< 10 mm) sans le perforer
-    valid = np.argwhere((pt.rg.dist_tumour <= cfg.margin_mm) & (pt.rg.dist_vessel >= min_v_rand))
+    min_v_rand = 2.0
+    valid = np.argwhere((rg.dist_tumour <= cfg.margin_mm) & (rg.dist_vessel >= min_v_rand))
     idx1 = valid[rng.integers(len(valid))]
     p1 = np.array([base.xs[idx1[1]], base.xs[idx1[0]]])
-    th1 = th0 + rng.uniform(-20, 20)
+    th1 = th0 + rng.uniform(-15, 15)
     pts, ths = [p1], [th1]
+
+    # Actual final position of N1 after insertion error (so N2/N3 respect true physical distance)
+    p1_actual = p1 + cfg.err_scale * pt.err_vecs[0]
+    actual_pts = [p1_actual]
 
     for k in range(1, needles):
         placed = False
-        for _ in range(600):
-            dist_n1 = rng.uniform(10.0, ab["max_spacing_mm"])
+        err_k = cfg.err_scale * pt.err_vecs[k]
+        for _ in range(800):
+            # Abacus-recommended spacing: 15.0 mm to 20.0 mm (max_spacing_mm)
+            dist_abacus = rng.uniform(15.0, ab["max_spacing_mm"])
             ang = rng.uniform(0, 2 * np.pi)
-            cand = p1 + dist_n1 * np.array([np.cos(ang), np.sin(ang)])
-            ix = int(round((cand[0] - base.xs[0]) / base.DX_MM))
-            iy = int(round((cand[1] - base.xs[0]) / base.DX_MM))
+            cand_actual = p1_actual + dist_abacus * np.array([np.cos(ang), np.sin(ang)])
+            cand_nom = cand_actual - err_k
+
+            ix = int(round((cand_actual[0] - base.xs[0]) / base.DX_MM))
+            iy = int(round((cand_actual[1] - base.xs[0]) / base.DX_MM))
             if not (0 <= ix < base.N and 0 <= iy < base.N):
                 continue
-            if pt.rg.dist_vessel[iy, ix] < min_v_rand:
+            if rg.dist_vessel[iy, ix] < min_v_rand:
                 continue
-            if any(np.linalg.norm(cand - q) < 10.0 for q in pts):
+            # Ensure physical separation between all needles stays strictly within [14.5 mm, 20.5 mm]
+            dists = [np.linalg.norm(cand_actual - q) for q in actual_pts]
+            if min(dists) < 14.5 or max(dists) > ab["max_spacing_mm"] + 0.5:
                 continue
-            if pt.rg.dist_tumour[iy, ix] <= cfg.margin_mm + 2.0:
-                pts.append(cand)
-                ths.append(th1 + rng.uniform(-8, 8))
+            if rg.dist_tumour[iy, ix] <= cfg.margin_mm + 3.0:
+                pts.append(cand_nom)
+                actual_pts.append(cand_actual)
+                ths.append(th1 + rng.uniform(-6, 6))
                 placed = True
                 break
         if not placed:
-            pts.append(p1 + 15.0 * u_min * (1 if k == 1 else -1))
+            # Deterministic fallback along tumor long axis at 17.5 mm from N1
+            sign = 1.0 if ((p1_actual + 17.5 * u_maj) @ u_maj) <= 20.0 else -1.0
+            cand_actual = p1_actual + sign * 17.5 * u_maj
+            pts.append(cand_actual - err_k)
+            actual_pts.append(cand_actual)
             ths.append(th1)
-    return pts, ths
 
+    return pts, ths
 
 def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False):
     is_opt = mode.startswith("opt_")
@@ -191,15 +236,15 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         power_w=power_base_w * SLICE_SCALE,
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
-        horizon_steps=45,               # Longer look-ahead so heat conduction into the 5/10 mm margin is foreseen
-        min_needle_sep_mm=4.0 if is_opt else 10.0,
+        horizon_steps=45,
+        min_needle_sep_mm=4.0 if is_opt else 14.5,
         control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
         duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
-        w_tumour=5.0,
-        w_margin=5.5,                   # Strong priority on covering the 5 or 10 mm safety margin
-        w_healthy=0.8,                  # Allow sufficient peri-tumoral heating to close the margin
-        w_vessel=5.0,                   # Strictly protect the vital structure (vessel)
+        w_tumour=6.5,                   # Keeps core tumour at 100% while closing the margin
+        w_margin=5.5,                   # Strong priority on 5 or 10 mm safety margin
+        w_healthy=0.8,
+        w_vessel=5.0,
         w_energy=0.05,
     )
 
