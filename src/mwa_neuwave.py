@@ -19,6 +19,9 @@ Corrections appliquées :
        le garde d'exécution v_new >= 4.0.
   [S]  plancher de couverture de la marge (opt_*) : pénalité quadratique si la couverture prédite
        de target_eval (Om >= 1) est < 95 %, plancher monté progressivement en fin de traitement.
+  [T]  RANDOM : (1) demo = K tirages indépendants (--random-draws, défaut 20), tirage médian tracé +
+       médiane [IQR] dans l'encadré ; (2) à 1 aiguille, N1 tiré au hasard dans la tumeur (>= 2 mm du
+       vaisseau) au lieu d'être identique à FIXED. Tirage 0 inchangé pour >= 2 aiguilles.
   [D]  abaques (fusion édition DeepSeek) : sonde PRS_35 (15G) ajoutée, PRS_15 rein et LK foie mis à jour.
 
 Non modifié (signalé) :
@@ -151,11 +154,13 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
     )
     return pt, morph
   
-def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
+def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, draw: int = 0):
     """
     - N1 identique dans toutes les configurations.
     - 'fixed'  : N2 (et N3) le long du grand axe (espacement abaque 15-20 mm).
     - 'random' : N2 (et N3) aléatoire dans l'espacement abaque et >= 2.0 mm du vaisseau.
+                 À 1 aiguille, N1 est lui-même tiré au hasard dans la tumeur (>= 2 mm du vaisseau).
+                 `draw` change le tirage (draw=0 : tirage historique pour >= 2 aiguilles).
     """
     ab = pt.abacus
     rg = pt.rg
@@ -203,9 +208,14 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
             ]
         return pts, [th0] * needles
 
-    rng = np.random.default_rng(75_000 + pt.seed)
+    rng = np.random.default_rng(75_000 + pt.seed + 1_000 * draw)
     min_v_rand = 2.0
-    pts, ths = [p1.copy()], [th0]
+    if needles == 1:                                   # [T] N1 aléatoire (sinon RANDOM == FIXED)
+        iy_c, ix_c = np.nonzero(rg.tumour & (rg.dist_vessel >= min_v_rand))
+        if len(ix_c):
+            kk = int(rng.integers(len(ix_c)))
+            p1 = np.array([base.X[iy_c[kk], ix_c[kk]], base.Y[iy_c[kk], ix_c[kk]]], dtype=float)
+    pts, ths = [p1.copy()], [th0 if needles > 1 else th0 + rng.uniform(-8, 8)]
 
     for k in range(1, needles):
         placed = False
@@ -400,14 +410,14 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
     _, Om_pred = eval_cost(acts)
     return ([a[0] for a in acts], [a[1] for a in acts], [a[2] for a in acts], [a[3] for a in acts]), Om_pred
 
-def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False):
+def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False, draw: int = 0):
     is_opt = mode.startswith("opt_")
     ab = pt.abacus
     power_base_w = float(ab["power_w"])
     t_end_s = float(ab["time_min"] * 60.0)
     SLICE_SCALE = 0.045
 
-    init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles)
+    init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles, draw=draw)
     probes = [p.copy() for p in init_pts]
     theta_cmd = list(init_ths)
 
@@ -431,7 +441,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
     # [C7] pt.pf_plan = 1.0 maintenu : restaurer exigerait plan_two_probes (hors périmètre).
     pt.pf_plan = tuple([1.0] * needles)
-    rng = np.random.default_rng(80_000 + pt.seed + len(mode))
+    rng = np.random.default_rng(80_000 + pt.seed + len(mode) + 7_919 * draw)
     rg, plant, nom = pt.rg, pt.plant, pt.nominal
     n_stage = int(cfg_run.stage_s / base.DT)
     n_stages = int(t_end_s / cfg_run.stage_s)
@@ -549,6 +559,23 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     )
     return dict(metrics=met, T=T, Om=Om, history=hist, trajectories=[np.array(t) for t in traj])
 
+def run_random_draws(pt, cfg: base.Config, needles: int, K: int, record=False):
+    """[T] K tirages RANDOM indépendants pour le même patient. Renvoie le tirage médian (selon target_cov)
+    avec res["mc"] = statistiques (médiane, IQR, moyenne, écart-type, min, max) sur les K tirages."""
+    runs = [run_arm_neuwave_3d_ready(pt, cfg, "random", needles, record=record, draw=d) for d in range(K)]
+    cov = np.array([r["metrics"]["target_cov"] for r in runs], dtype=float)
+    idx = int(np.argmin(np.abs(cov - np.median(cov))))
+    stats = {}
+    for key in ("target_cov", "tumour_cov", "tmax_vessel", "healthy_dmg", "rf_energy_J"):
+        v = np.array([r["metrics"][key] for r in runs], dtype=float)
+        q1, q2, q3 = np.percentile(v, [25, 50, 75])
+        stats[key] = dict(median=float(q2), q1=float(q1), q3=float(q3), mean=float(v.mean()),
+                          std=float(v.std(ddof=1)) if K > 1 else 0.0, min=float(v.min()), max=float(v.max()))
+    res = dict(runs[idx])
+    res["mc"] = dict(n=K, shown_draw=idx, stats=stats)
+    return res
+
+
 def plot_neuwave_results(pt, cfg, results, outdir):
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -596,12 +623,18 @@ def plot_neuwave_results(pt, cfg, results, outdir):
         if nm != ref:
             lines.append(f"vs {ref}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin")
         lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f}°C")
+        if "mc" in arm:                                                             # [T]
+            st, n_mc = arm["mc"]["stats"], arm["mc"]["n"]
+            tc, tv = st["target_cov"], st["tmax_vessel"]
+            lines.append(f"median of {n_mc} draws: margin {tc['median']:.0%} [{tc['q1']:.0%}-{tc['q3']:.0%}] "
+                         f"| vessel Tmax max {tv['max']:.0f}°C")
         lines.extend(st_lines)
 
         a_.text(0.02, 0.02, "\n".join(lines), transform=a_.transAxes, fontsize=7, va="bottom",
                 bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="0.5", alpha=0.93), zorder=9)
         n_lbl = "needle" if pt.abacus["needles"] == 1 else "needles"
-        a_.set_title(f"{nm.upper()}\n({pt.abacus['probe']} - {pt.abacus['gauge']}G | {pt.abacus['needles']} {n_lbl})", fontsize=9, fontweight="bold")
+        tag = f" (median of {arm['mc']['n']})" if "mc" in arm else ""
+        a_.set_title(f"{nm.upper()}{tag}\n({pt.abacus['probe']} - {pt.abacus['gauge']}G | {pt.abacus['needles']} {n_lbl})", fontsize=9, fontweight="bold")
         a_.set_xlim(-30, 30); a_.set_ylim(-30, 30); a_.set_aspect("equal")
         a_.set_xlabel("x (mm)", fontsize=8)
         if a_ is ax[0][0]:
@@ -654,6 +687,8 @@ def main():
         if name == "demo":
             p.add_argument("--seed", type=int, default=29)
             p.add_argument("--plots", action="store_true")
+            p.add_argument("--random-draws", dest="random_draws", type=int, default=20,
+                           help="nombre de tirages RANDOM indépendants (le tirage médian est tracé)")
         else:
             p.add_argument("--n", type=int, default=50)
             p.add_argument("--jobs", type=int, default=4, help="Parallel worker processes")
@@ -670,11 +705,21 @@ def main():
               f"(expected {ab['len_cm']}x{ab['diam_cm']} cm vs target {ab['target_len_cm']}x{ab['target_diam_cm']} cm)")
         results = {}
         for nm in arms:
-            res = run_arm_neuwave_3d_ready(pt, cfg, nm, args.needles, record=args.plots)
+            if nm == "random" and args.random_draws > 1:
+                res = run_random_draws(pt, cfg, args.needles, args.random_draws, record=args.plots)
+            else:
+                res = run_arm_neuwave_3d_ready(pt, cfg, nm, args.needles, record=args.plots)
             results[nm] = res
             m = res["metrics"]
             print(f"[{nm:14s}] Tumour={m['tumour_cov']:.1%} | Margin={m['target_cov']:.1%} | "
                   f"Vessel_Tmax={m['tmax_vessel']:.1f}°C | Settings={m['needle_settings']}")
+            if "mc" in res:                                                         # [T]
+                st = res["mc"]["stats"]
+                print(f"{'':16s}  RANDOM x{res['mc']['n']} (affiché = tirage médian n°{res['mc']['shown_draw']}): "
+                      f"margin median {st['target_cov']['median']:.1%} [IQR {st['target_cov']['q1']:.1%}-{st['target_cov']['q3']:.1%}, "
+                      f"min {st['target_cov']['min']:.1%}] | tumour median {st['tumour_cov']['median']:.1%} | "
+                      f"Vessel_Tmax median {st['tmax_vessel']['median']:.1f}°C (max {st['tmax_vessel']['max']:.1f}°C) | "
+                      f"healthy {st['healthy_dmg']['median']:.2f} | energy {st['rf_energy_J']['median'] / 1000:.2f} kJ")
         if args.plots:
             plot_neuwave_results(pt, cfg, results, args.out)
             print(f"Figure saved to {args.out}/neuwave_damage_maps.png")
