@@ -343,26 +343,27 @@ def plot_neuwave_results(pt, cfg, results, outdir):
             a_.annotate(f"N{j + 1}", tr[0], textcoords="offset points", xytext=(6, 6), fontsize=8, fontweight="bold", color=col, path_effects=halo, zorder=7)
 
         st_lines = [f"N{s['needle']}: {s['power_W']:.0f}W | {s['time_min']:.1f}min ({s['time_s']:.0f}s)" for s in m["needle_settings"]]
-        lines = [f"marge ({cfg.margin_mm:.0f}mm) {m['target_cov']:.0%} | tumeur {m['tumour_cov']:.0%} | RF {m['rf_energy_J'] / 1000:.2f} kJ"]
+        lines = [f"margin ({cfg.margin_mm:.0f}mm) {m['target_cov']:.0%} | tumour {m['tumour_cov']:.0%} | energy {m['rf_energy_J'] / 1000:.2f} kJ"]
         if nm != ref:
-            lines.append(f"vs {ref}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts marge")
-        lines.append(f"dmg sain {m['healthy_dmg']:.2f} | Tmax vaisseau {m['tmax_vessel']:.0f}°C")
+            lines.append(f"vs {ref}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin")
+        lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f}°C")
         lines.extend(st_lines)
 
         a_.text(0.02, 0.02, "\n".join(lines), transform=a_.transAxes, fontsize=7, va="bottom",
                 bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="0.5", alpha=0.93), zorder=9)
-        a_.set_title(f"{nm.upper()}\n({pt.abacus['probe']} - {pt.abacus['gauge']}G | {pt.abacus['needles']} aig.)", fontsize=9, fontweight="bold")
+        n_lbl = "needle" if pt.abacus["needles"] == 1 else "needles"
+        a_.set_title(f"{nm.upper()}\n({pt.abacus['probe']} - {pt.abacus['gauge']}G | {pt.abacus['needles']} {n_lbl})", fontsize=9, fontweight="bold")
         a_.set_xlim(-30, 30); a_.set_ylim(-30, 30); a_.set_aspect("equal")
         a_.set_xlabel("x (mm)", fontsize=8)
         if a_ is ax[0][0]:
             a_.set_ylabel("y (mm)", fontsize=8)
 
     handles = [Patch(fc=c, ec="0.5", label=l) for c, l in zip(base.COV_COLOURS, base.COV_LABELS)] + [
-        Line2D([], [], color="k", lw=3, label="trajectoire"),
+        Line2D([], [], color="k", lw=3, label="needle path"),
         Line2D([], [], marker="o", color="k", ls="", mec="white", ms=8, label="insertion"),
-        Line2D([], [], marker="D", color="k", mfc="white", ls="", ms=7, label="pose finale"),
-        Line2D([], [], color="#08519c", lw=1.8, label="structure à risque"),
-        Line2D([], [], color="#444444", ls="--", label="marge cible")
+        Line2D([], [], marker="D", color="k", mfc="white", ls="", ms=7, label="final pose"),
+        Line2D([], [], color="#08519c", lw=1.8, label="vital structure (vessel)"),
+        Line2D([], [], color="#444444", ls="--", label="target margin")
     ]
     fig.subplots_adjust(bottom=0.22, wspace=0.08)
     fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=7.5, frameon=False)
