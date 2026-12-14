@@ -104,131 +104,177 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
 
 def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int):
     """
-    - 'fixed'  : Geometry derived from tumor morphology, vessel clearance, and NeuWave abacus:
-                 needles are aligned along the tumor's LONG AXIS (u_maj), spaced according
-                 to target/abacus length (15-20 mm, <= 20 mm IFU max), and shifted away from
-                 the vessel if needed to maintain >= 6 mm vessel clearance.
-    - 'random' : N1 is placed randomly inside the target (allowed < 10 mm from the vessel,
-                 >= 2 mm from lumen). N2 and N3 strictly obey the NeuWave abacus spacing
-                 recommendation (15.0 to 20.0 mm from N1 and >= 15.0 mm from each other)
-                 even after insertion error is applied.
+    - N1 is IDENTICAL across all 5 configurations (FIXED, RANDOM, OPT_PLACEMENT, OPT_PARAMS, OPT_BOTH).
+    - 'fixed'  : N2 (and N3) placed symmetrically along the tumor's LONG AXIS (15-20 mm abacus spacing).
+    - 'random' : N1 is identical to FIXED; N2 (and N3) placed randomly within abacus spacing (15-20 mm from N1)
+                 and >= 2.0 mm from the vessel lumen.
     """
     ab = pt.abacus
     rg = pt.rg
     c, th0 = ab["centroid"].copy(), ab["major_deg"]
     rad = np.deg2rad(th0)
-    u_maj = np.array([np.cos(rad), np.sin(rad)])       # Long axis of the tumor
-    u_min = np.array([-np.sin(rad), np.cos(rad)])      # Short axis of the tumor
+    u_maj = np.array([np.cos(rad), np.sin(rad)])
+    u_min = np.array([-np.sin(rad), np.cos(rad)])
 
-    # Vector pointing away from the vessel centroid
     v_pts = np.c_[base.X[rg.vessel], base.Y[rg.vessel]]
     v_cent = v_pts.mean(0) if len(v_pts) else np.array([30.0, 0.0])
     away_vec = c - v_cent
     away_vec = away_vec / (np.linalg.norm(away_vec) + 1e-9)
 
-    if mode != "random":
-        # Spacing adapted to target & abacus long axis, strictly within NeuWave IFU (15 - 20 mm)
-        ideal_sep = float(np.clip(ab["target_len_cm"] * 10.0 * 0.45, 15.0, ab["max_spacing_mm"]))
-        c_safe = c.copy()
-        # Shift center slightly away from vessel if too close (< 7 mm)
-        for _ in range(10):
-            ix = int(np.clip(round((c_safe[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
-            iy = int(np.clip(round((c_safe[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
-            if rg.dist_vessel[iy, ix] >= 7.0:
-                break
-            c_safe += 1.0 * away_vec
+    c_safe = c.copy()
+    for _ in range(10):
+        ix = int(np.clip(round((c_safe[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+        iy = int(np.clip(round((c_safe[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+        if rg.dist_vessel[iy, ix] >= 7.0:
+            break
+        c_safe += 1.0 * away_vec
 
+    ideal_sep = float(np.clip(ab["target_len_cm"] * 10.0 * 0.45, 15.0, ab["max_spacing_mm"]))
+
+    if needles == 1:
+        p1 = c_safe.copy()
+    elif needles == 2:
+        p1 = c_safe - 0.5 * ideal_sep * u_maj
+    else:
+        apex_dir = u_min if (u_min @ away_vec) >= 0 else -u_min
+        h_tri = ideal_sep * np.sqrt(3) / 2.0
+        p1 = c_safe - 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir
+
+    if mode != "random":
         if needles == 1:
-            pts = [c_safe]
+            pts = [p1]
         elif needles == 2:
-            # Aligned along the LONG AXIS (u_maj) of the tumor, parallel to the vessel
-            pts = [c_safe - 0.5 * ideal_sep * u_maj, c_safe + 0.5 * ideal_sep * u_maj]
+            pts = [p1, c_safe + 0.5 * ideal_sep * u_maj]
         else:
-            # 3-needle triangular array with base along the LONG AXIS (u_maj) and apex away from vessel
             apex_dir = u_min if (u_min @ away_vec) >= 0 else -u_min
             h_tri = ideal_sep * np.sqrt(3) / 2.0
             pts = [
-                c_safe - 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
+                p1,
                 c_safe + 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
                 c_safe + (2.0 * h_tri / 3.0) * apex_dir,
             ]
         return pts, [th0] * needles
 
-    # Mode RANDOM: N1 random (can be < 10 mm from vessel), N2 & N3 constrained by abacus (15 - 20 mm)
     rng = np.random.default_rng(75_000 + pt.seed)
     min_v_rand = 2.0
-    valid = np.argwhere((rg.dist_tumour <= cfg.margin_mm) & (rg.dist_vessel >= min_v_rand))
-    idx1 = valid[rng.integers(len(valid))]
-    p1 = np.array([base.xs[idx1[1]], base.xs[idx1[0]]])
-    th1 = th0 + rng.uniform(-15, 15)
-    pts, ths = [p1], [th1]
-
-    # Actual final position of N1 after insertion error (so N2/N3 respect true physical distance)
-    p1_actual = p1 + cfg.err_scale * pt.err_vecs[0]
-    actual_pts = [p1_actual]
+    pts, ths = [p1.copy()], [th0]
 
     for k in range(1, needles):
         placed = False
-        err_k = cfg.err_scale * pt.err_vecs[k]
         for _ in range(800):
-            # Abacus-recommended spacing: 15.0 mm to 20.0 mm (max_spacing_mm)
             dist_abacus = rng.uniform(15.0, ab["max_spacing_mm"])
             ang = rng.uniform(0, 2 * np.pi)
-            cand_actual = p1_actual + dist_abacus * np.array([np.cos(ang), np.sin(ang)])
-            cand_nom = cand_actual - err_k
-
-            ix = int(round((cand_actual[0] - base.xs[0]) / base.DX_MM))
-            iy = int(round((cand_actual[1] - base.xs[0]) / base.DX_MM))
+            cand = p1 + dist_abacus * np.array([np.cos(ang), np.sin(ang)])
+            ix = int(round((cand[0] - base.xs[0]) / base.DX_MM))
+            iy = int(round((cand[1] - base.xs[0]) / base.DX_MM))
             if not (0 <= ix < base.N and 0 <= iy < base.N):
                 continue
             if rg.dist_vessel[iy, ix] < min_v_rand:
                 continue
-            # Ensure physical separation between all needles stays strictly within [14.5 mm, 20.5 mm]
-            dists = [np.linalg.norm(cand_actual - q) for q in actual_pts]
+            dists = [np.linalg.norm(cand - q) for q in pts]
             if min(dists) < 14.5 or max(dists) > ab["max_spacing_mm"] + 0.5:
                 continue
-            if rg.dist_tumour[iy, ix] <= cfg.margin_mm + 3.0:
-                pts.append(cand_nom)
-                actual_pts.append(cand_actual)
-                ths.append(th1 + rng.uniform(-6, 6))
+            if rg.dist_tumour[iy, ix] <= cfg.margin_mm + 4.0:
+                pts.append(cand)
+                ths.append(th0 + rng.uniform(-8, 8))
                 placed = True
                 break
         if not placed:
-            # Deterministic fallback along tumor long axis at 17.5 mm from N1
-            sign = 1.0 if ((p1_actual + 17.5 * u_maj) @ u_maj) <= 20.0 else -1.0
-            cand_actual = p1_actual + sign * 17.5 * u_maj
-            pts.append(cand_actual - err_k)
-            actual_pts.append(cand_actual)
-            ths.append(th1)
+            sign = 1.0 if ((p1 + 17.5 * u_maj) @ u_maj) <= 20.0 else -1.0
+            pts.append(p1 + sign * 17.5 * u_maj)
+            ths.append(th0)
 
     return pts, ths
+
+
+def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode):
+    rg, nom = pt.rg, pt.nominal
+    K = len(est_probes)
+    can_move = mode in ("opt_placement", "opt_both")
+    can_tune = mode in ("opt_params", "opt_both")
+    MIN_VESSEL_CLEARANCE_MM = 5.0
+    MIN_PROBE_SEP_MM = 8.0
+
+    unc = rg.target_eval & ((1.0 - np.exp(-MOm)) < 0.632)
+    owner = np.argmin([np.hypot(base.X - p[0], base.Y - p[1]) for p in est_probes], axis=0)
+    acts = [(np.zeros(2), 0.0, float(pf_prev[i]), float(duty_prev[i])) for i in range(K)]
+
+    def eval_cost(a_):
+        pr = [est_probes[i] + a_[i][0] for i in range(K)]
+        th = [est_thetas[i] + a_[i][1] for i in range(K)]
+        pw = [cfg_run.power_w * a_[i][2] for i in range(K)]
+        du = [a_[i][3] for i in range(K)]
+        e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
+        T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
+        d = 1.0 - np.exp(-Om)
+        J = (cfg_run.w_tumour * (1.0 - d[rg.tumour].mean())
+             + cfg_run.w_margin * (1.0 - d[rg.margin_ring].mean())
+             + cfg_run.w_healthy * d[rg.band].mean()
+             + cfg_run.w_vessel * d[rg.vessel_ring].mean()
+             + cfg_run.w_energy * e_frac)
+        if T[rg.vessel_ring].max() > 47.0 or Om[rg.nontarget].max() > cfg_run.nontarget_om_limit:
+            J += 8.0
+        return J, Om
+
+    for i in range(K):
+        ep = est_probes[i]
+        shifts, dths = [np.zeros(2)], [0.0]
+        if can_move:
+            mine = unc & (owner == i)
+            if mine.sum() < 3:
+                mine = unc
+            if mine.sum() >= 3:
+                cu = np.array([base.X[mine].mean(), base.Y[mine].mean()])
+                dv = cu - ep
+                nrm = np.linalg.norm(dv)
+                if nrm > 1e-6:
+                    dv /= nrm
+                    shifts += [1.5 * dv, 3.0 * dv]
+                    tgt = np.degrees(np.arctan2(dv[1], dv[0]))
+                    dths.append(float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -25, 25)))
+            shifts += [np.array(v) for v in ([1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5])]
+
+        levels = tuple(cfg_run.control_power_levels) if can_tune else (float(pf_prev[i]),)
+        duties = tuple(cfg_run.duty_levels) if (can_tune and cfg_run.allow_dwell) else (1.0,)
+
+        best_i = (np.inf, acts[i])
+        for sh in shifts:
+            newp = ep + sh
+            ix = int(round((newp[0] - base.xs[0]) / base.DX_MM))
+            iy = int(round((newp[1] - base.xs[0]) / base.DX_MM))
+            if not (0 <= ix < base.N and 0 <= iy < base.N):
+                continue
+            if rg.dist_vessel[iy, ix] < MIN_VESSEL_CLEARANCE_MM:
+                continue
+            other_pos = [est_probes[j] + acts[j][0] for j in range(K) if j != i]
+            if any(np.linalg.norm(newp - op) < MIN_PROBE_SEP_MM for op in other_pos):
+                continue
+
+            for dth in dths:
+                for pf in levels:
+                    for du in (duties if pf > 0 else (1.0,)):
+                        trial = list(acts)
+                        trial[i] = (sh, dth, pf, du)
+                        J, _ = eval_cost(trial)
+                        if J < best_i[0]:
+                            best_i = (J, (sh, dth, pf, du))
+        acts[i] = best_i[1]
+
+    _, Om_pred = eval_cost(acts)
+    return ([a[0] for a in acts], [a[1] for a in acts], [a[2] for a in acts], [a[3] for a in acts]), Om_pred
 
 def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False):
     is_opt = mode.startswith("opt_")
     ab = pt.abacus
     power_base_w = float(ab["power_w"])
     t_end_s = float(ab["time_min"] * 60.0)
-    SLICE_SCALE = 0.045  # Calibré pour que 65W-140W 3D corresponde à un tir continu 10 min en 2D
+    SLICE_SCALE = 0.045
 
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles)
-    if mode == "fixed":
-        probes = [p.copy() for p in init_pts]
-        theta_cmd = list(init_ths)
-        cals_eff = [1.0] * needles
-        biases_eff = [0.0] * needles
-    else:
-        probes = [p + cfg.err_scale * pt.err_vecs[i] for i, p in enumerate(init_pts)]
-        theta_cmd = list(init_ths)
-        cals_eff = list(pt.cals[:needles])
-        biases_eff = list(pt.aoa_biases[:needles])
-
-    ctl = None
-    if mode == "opt_placement":
-        ctl = base.Controls(allow_shift=True, allow_power=False, allow_dwell=False)
-    elif mode == "opt_params":
-        ctl = base.Controls(allow_shift=False, allow_power=True, allow_dwell=True)
-    elif mode == "opt_both":
-        ctl = base.Controls(allow_shift=True, allow_power=True, allow_dwell=True)
+    probes = [p.copy() for p in init_pts]
+    theta_cmd = list(init_ths)
+    cals_eff = [1.0] * needles if mode == "fixed" else list(pt.cals[:needles])
+    biases_eff = [0.0] * needles if mode == "fixed" else list(pt.aoa_biases[:needles])
 
     cfg_run = base.Config(
         organ=cfg.organ,
@@ -237,14 +283,14 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         t_end_s=t_end_s,
         margin_mm=cfg.margin_mm,
         horizon_steps=45,
-        min_needle_sep_mm=4.0 if is_opt else 14.5,
+        min_needle_sep_mm=8.0,
         control_power_levels=(0.0, 0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
         duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
-        w_tumour=6.5,                   # Keeps core tumour at 100% while closing the margin
-        w_margin=5.5,                   # Strong priority on 5 or 10 mm safety margin
+        w_tumour=6.5,
+        w_margin=5.5,
         w_healthy=0.8,
-        w_vessel=5.0,
+        w_vessel=5.5,
         w_energy=0.05,
     )
 
@@ -272,15 +318,19 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
         if shutdown:
             pfs = [0.0] * needles
-        elif ctl is not None:
-            (shifts, dths, pfs, duties), Om_pred = base.choose_action_multi(
-                MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, (budget - energy) / budget, pf_prev, duty_prev, ctl
+        elif is_opt:
+            (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
+                MT, MOm, est_probes, est_thetas, gain, pt, cfg_run, pf_prev, duty_prev, mode
             )
             pf_prev, duty_prev = list(pfs), list(duties)
 
         for i in range(needles):
             if np.any(shifts[i]):
-                probes[i] = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
+                cand_p = probes[i] + shifts[i] + rng.normal(0, cfg_run.exec_sigma_mm, 2)
+                ix = int(np.clip(round((cand_p[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+                iy = int(np.clip(round((cand_p[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+                if rg.dist_vessel[iy, ix] >= 5.0:
+                    probes[i] = cand_p
         path_mm += sum(float(np.linalg.norm(v)) for v in shifts)
         ang_deg += sum(abs(float(v)) for v in dths)
         theta_cmd = [theta_cmd[i] + dths[i] for i in range(needles)]
@@ -308,7 +358,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         Om_th = MOm + dOm_th
 
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties), energy_J=energy)
-        if ctl is not None:
+        if is_opt:
             ep = [probes[i] + rng.normal(0, cfg_run.pos_sigma_mm, 2) for i in range(needles)]
             eth = [theta_act[i] + rng.normal(0, cfg_run.theta_sigma_deg) for i in range(needles)]
             Te, Oe = base.advance_multi(
