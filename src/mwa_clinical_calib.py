@@ -301,38 +301,37 @@ def plot_clinical_comparison(pt, cfg, results: dict, outdir: str):
     plt.close(fig)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Patient-Specific MWA Calibration & Simulation from 2D Segmented Masks")
-    ap.add_argument("--pre", required=True, help="Pre-ablation segmented mask (.png/.npy): 0=organ, 1=tumour, 2=vessel (optional)")
-    ap.add_argument("--needles-img", required=True, help="Segmented needles mask (.png/.npy): 1, 2, or 3 needles")
-    ap.add_argument("--post", required=True, help="Post-ablation segmented necrosis mask (.png/.npy)")
-    ap.add_argument("--probe", default="PR", choices=sorted(nw.NEUWAVE_PROBES))
-    ap.add_argument("--organ", default="liver", choices=["liver", "kidney", "lung"])
-    ap.add_argument("--margin", type=float, default=5.0, choices=(5.0, 10.0))
-    ap.add_argument("--px-mm", type=float, default=1.0, help="Pixel spacing of uploaded 2D images [mm/pixel]")
-    ap.add_argument("--actual-power", type=float, default=None, help="Actual generator power used clinically [W] (defaults to abacus)")
-    ap.add_argument("--actual-time", type=float, default=None, help="Actual ablation time used clinically [min] (defaults to abacus)")
-    ap.add_argument("--sim-arms", default="fixed,opt_placement,opt_params,opt_both", help="Simulated arms to compare against clinical case")
-    ap.add_argument("--out", default="clinical_calib_out")
-    args = ap.parse_args()
+def _find_case_dirs(root_dir: str) -> list[str]:
+    """Finds all directories containing pre.*, needles.*, and post.* masks (single case or batch cohort)."""
+    found = []
+    for dirpath, _, filenames in os.walk(root_dir):
+        has_pre = any(f.startswith("pre.") for f in filenames)
+        has_needles = any(f.startswith("needles.") for f in filenames)
+        has_post = any(f.startswith("post.") for f in filenames)
+        if has_pre and has_needles and has_post:
+            found.append(dirpath)
+    return sorted(found)
+
+
+def _process_single_case(case_dir: str, args, out_dir: str) -> dict:
+    """Runs calibration + digital twin comparison for one segmented patient directory."""
+    case_name = os.path.basename(os.path.normpath(case_dir))
+    pre_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("pre.")])[0]
+    needles_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("needles.")])[0]
+    post_file = sorted([os.path.join(case_dir, f) for f in os.listdir(case_dir) if f.startswith("post.")])[0]
 
     cfg = base.Config(organ=args.organ, margin_mm=args.margin)
-    pt = build_patient_from_images(args.pre, args.needles_img, args.post, cfg, args.probe, px_mm=args.px_mm)
+    pt = build_patient_from_images(pre_file, needles_file, post_file, cfg, args.probe, px_mm=args.px_mm)
     needles = len(pt.obs_probes)
     p_clin = args.actual_power if args.actual_power is not None else pt.abacus["power_w"]
     t_clin = args.actual_time if args.actual_time is not None else pt.abacus["time_min"]
 
-    print(f"=== Clinical Case Loaded | {pt.abacus['probe']} ({pt.abacus['gauge']}G) | {needles} needle(s) | Vessel present: {pt.geom['has_vessel']} ===")
-    for i, (xy, th) in enumerate(zip(pt.obs_probes, pt.obs_thetas)):
-        print(f"  Segmented Needle N{i+1}: center=({xy[0]:.1f}, {xy[1]:.1f}) mm, angle={th:.1f} deg")
-
+    print(f"\n=== Case: {case_name} | {pt.abacus['probe']} ({pt.abacus['gauge']}G) | {needles} needle(s) | Vessel: {pt.geom['has_vessel']} ===")
     results = {}
     results["clinical_actual"] = evaluate_ground_truth(pt, p_clin, t_clin)
     cal_scale, cal_res = calibrate_patient_model(pt, cfg, p_clin, t_clin)
     results["calibrated_replay"] = cal_res
-    print(f"[Calibration] Optimal tissue scale = {cal_scale:.3f}x | Dice vs Post-Ablation = {cal_res['metrics']['gt_dice']:.3f}")
 
-    # Apply calibrated scaling to simulations on this exact patient anatomy
     pt.cals = [cal_scale] * needles
     for arm in [a.strip() for a in args.sim_arms.split(",") if a.strip()]:
         res = nw.run_arm_neuwave_3d_ready(pt, cfg, arm, needles, record=False)
@@ -344,12 +343,90 @@ def main():
 
     for nm, r in results.items():
         m = r["metrics"]
-        print(f"[{nm:18s}] Tumour={m['tumour_cov']:.1%} | Margin={m['target_cov']:.1%} | Dice_vs_Clinical={m.get('gt_dice', 1.0):.2f}")
+        print(f"  [{nm:18s}] Tumour={m['tumour_cov']:.1%} | Margin={m['target_cov']:.1%} | Dice_vs_Clinical={m.get('gt_dice', 1.0):.2f}")
 
-    plot_clinical_comparison(pt, cfg, results, args.out)
-    with open(f"{args.out}/clinical_comparison.json", "w") as f:
+    os.makedirs(out_dir, exist_ok=True)
+    plot_clinical_comparison(pt, cfg, results, out_dir)
+    with open(f"{out_dir}/clinical_comparison.json", "w") as f:
         json.dump({k: v["metrics"] for k, v in results.items()}, f, indent=2, default=float)
-    print(f"Saved comparison figure & JSON to {args.out}/")
+
+    return dict(
+        case=case_name,
+        probe=pt.abacus["probe"],
+        gauge=pt.abacus["gauge"],
+        needles=needles,
+        has_vessel=pt.geom["has_vessel"],
+        calibration_scale=round(cal_scale, 3),
+        replay_dice=cal_res["metrics"]["gt_dice"],
+        arms={k: v["metrics"] for k, v in results.items()},
+    )
+
+
+def main():
+    import csv
+    ap = argparse.ArgumentParser(description="Patient-Specific & Batch MWA Calibration from 2D Segmented Masks")
+    ap.add_argument("--batch-dir", default=None, help="Root folder containing one or multiple patient case folders")
+    ap.add_argument("--pre", default=None, help="Single-case pre-ablation segmented mask")
+    ap.add_argument("--needles-img", default=None, help="Single-case segmented needles mask")
+    ap.add_argument("--post", default=None, help="Single-case post-ablation segmented mask")
+    ap.add_argument("--probe", default="PR", choices=sorted(nw.NEUWAVE_PROBES))
+    ap.add_argument("--organ", default="liver", choices=["liver", "kidney", "lung"])
+    ap.add_argument("--margin", type=float, default=5.0, choices=(5.0, 10.0))
+    ap.add_argument("--px-mm", type=float, default=1.0, help="Pixel spacing [mm/pixel]")
+    ap.add_argument("--actual-power", type=float, default=None, help="Actual generator power [W]")
+    ap.add_argument("--actual-time", type=float, default=None, help="Actual ablation time [min]")
+    ap.add_argument("--sim-arms", default="fixed,opt_placement,opt_params,opt_both")
+    ap.add_argument("--out", default="clinical_calib_out")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    cohort_records = []
+
+    if args.batch_dir:
+        case_dirs = _find_case_dirs(args.batch_dir)
+        if not case_dirs:
+            raise ValueError(f"No valid case folders (containing pre.*, needles.*, post.*) found in {args.batch_dir}")
+        print(f"Found {len(case_dirs)} clinical case(s) in {args.batch_dir}")
+        for cdir in case_dirs:
+            cname = os.path.basename(os.path.normpath(cdir))
+            sub_out = args.out if len(case_dirs) == 1 else os.path.join(args.out, cname)
+            cohort_records.append(_process_single_case(cdir, args, sub_out))
+    elif args.pre and args.needles_img and args.post:
+        tmp_dir = os.path.dirname(os.path.abspath(args.pre))
+        cohort_records.append(_process_single_case(tmp_dir, args, args.out))
+    else:
+        raise ValueError("Provide either --batch-dir OR all three of --pre, --needles-img, --post.")
+
+    # Export cohort-wide CSV & JSON summary across all calibrated patients
+    with open(f"{args.out}/cohort_summary.json", "w") as f:
+        json.dump(cohort_records, f, indent=2, default=float)
+
+    csv_rows = []
+    for rec in cohort_records:
+        for arm_name, m in rec["arms"].items():
+            csv_rows.append(dict(
+                case=rec["case"],
+                probe=rec["probe"],
+                gauge=rec["gauge"],
+                needles=rec["needles"],
+                has_vessel=rec["has_vessel"],
+                calibration_scale=rec["calibration_scale"],
+                mode=arm_name,
+                tumour_cov=round(m["tumour_cov"], 4),
+                margin_cov=round(m["target_cov"], 4),
+                dice_target=round(m["dice"], 4),
+                dice_vs_clinical=m.get("gt_dice", 1.0),
+                healthy_dmg=round(m["healthy_dmg"], 4),
+                vessel_dmg=round(m["vessel_dmg"], 4),
+                vessel_tmax_C=round(m["tmax_vessel"], 1) if np.isfinite(m["tmax_vessel"]) else "",
+                energy_kJ=round(m["rf_energy_J"] / 1000.0, 2),
+            ))
+    if csv_rows:
+        with open(f"{args.out}/cohort_summary.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(csv_rows)
+        print(f"\nCohort summary saved to {args.out}/cohort_summary.csv ({len(cohort_records)} case(s))")
 
 
 if __name__ == "__main__":
