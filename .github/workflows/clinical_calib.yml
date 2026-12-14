@@ -1,12 +1,12 @@
-name: MWA Clinical Image Calibration
+name: MWA Clinical Image Calibration (Single or Batch)
 
 on:
   workflow_dispatch:
     inputs:
       case_location:
-        description: 'GitHub folder path (e.g. cases/patient_01) OR Google Drive shared folder URL'
+        description: 'GitHub folder (e.g. cases or cases/patient_01) OR Google Drive shared folder URL'
         required: true
-        default: 'cases/patient_01'
+        default: 'cases'
         type: string
       probe:
         description: 'NeuWave™ Probe used'
@@ -45,18 +45,18 @@ on:
         default: '1.0'
         type: string
       actual_power:
-        description: 'Actual generator power [W] (leave empty to use abacus default)'
+        description: 'Actual generator power [W] (optional, defaults to abacus)'
         required: false
         default: ''
         type: string
       actual_time:
-        description: 'Actual ablation duration [min] (leave empty to use abacus default)'
+        description: 'Actual ablation duration [min] (optional, defaults to abacus)'
         required: false
         default: ''
         type: string
 
 jobs:
-  calibrate-case:
+  calibrate-cases:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -72,27 +72,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt gdown
 
-      - name: Prepare Patient Masks (GitHub or Google Drive)
+      - name: Fetch Masks (GitHub or Google Drive)
         id: prep
         run: |
           LOC="${{ inputs.case_location }}"
           if [[ "$LOC" == http* ]]; then
-            mkdir -p downloaded_case
-            gdown --folder "$LOC" -O downloaded_case --remaining-ok
-            CASE_DIR=$(find downloaded_case -type f -name "pre.*" -exec dirname {} \; | head -n 1)
+            mkdir -p downloaded_cases
+            gdown --folder "$LOC" -O downloaded_cases --remaining-ok
+            echo "target_dir=downloaded_cases" >> $GITHUB_OUTPUT
           else
-            CASE_DIR="$LOC"
+            echo "target_dir=$LOC" >> $GITHUB_OUTPUT
           fi
-          echo "case_dir=$CASE_DIR" >> $GITHUB_OUTPUT
-          ls -la "$CASE_DIR"
 
-      - name: Run Patient-Specific Calibration & Simulation
+      - name: Run Single or Batch Calibration & Simulation
         run: |
-          CASE_DIR="${{ steps.prep.outputs.case_dir }}"
-          PRE_FILE=$(ls "$CASE_DIR"/pre.* | head -n 1)
-          NEEDLES_FILE=$(ls "$CASE_DIR"/needles.* | head -n 1)
-          POST_FILE=$(ls "$CASE_DIR"/post.* | head -n 1)
-
           EXTRA_ARGS=""
           if [ -n "${{ inputs.actual_power }}" ]; then
             EXTRA_ARGS="$EXTRA_ARGS --actual-power ${{ inputs.actual_power }}"
@@ -102,9 +95,7 @@ jobs:
           fi
 
           python src/mwa_clinical_calib.py \
-            --pre "$PRE_FILE" \
-            --needles-img "$NEEDLES_FILE" \
-            --post "$POST_FILE" \
+            --batch-dir "${{ steps.prep.outputs.target_dir }}" \
             --probe "${{ inputs.probe }}" \
             --organ "${{ inputs.organ }}" \
             --margin ${{ inputs.margin }} \
@@ -112,8 +103,8 @@ jobs:
             $EXTRA_ARGS \
             --out clinical_calib_out
 
-      - name: Upload Calibration & Comparison Artifacts
+      - name: Upload Calibration & Cohort Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: clinical-calib-${{ inputs.probe }}-margin${{ inputs.margin }}
+          name: clinical-cohort-${{ inputs.probe }}-margin${{ inputs.margin }}
           path: clinical_calib_out/
