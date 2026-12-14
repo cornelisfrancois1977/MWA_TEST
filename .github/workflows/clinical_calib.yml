@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - gdrive_secret
+          - generate_dummy_test_data
           - github_folder
       github_folder:
         description: 'GitHub folder path (only used if source_mode = github_folder)'
@@ -17,7 +18,7 @@ on:
         default: 'cases'
         type: string
       probe:
-        description: 'NeuWave™ Probe used'
+        description: 'Default NeuWave™ Probe (overridden by cases_config_json or metadata.json)'
         required: true
         default: 'PR'
         type: choice
@@ -31,7 +32,7 @@ on:
           - LN
           - SR
       organ:
-        description: 'Target Organ'
+        description: 'Default Target Organ (overridden by cases_config_json or metadata.json)'
         required: true
         default: 'liver'
         type: choice
@@ -40,7 +41,7 @@ on:
           - kidney
           - lung
       margin:
-        description: 'Target safety margin (5 or 10 mm)'
+        description: 'Default safety margin in mm (overridden by cases_config_json or metadata.json)'
         required: true
         default: '5.0'
         type: choice
@@ -48,17 +49,22 @@ on:
           - '5.0'
           - '10.0'
       px_mm:
-        description: 'Image pixel spacing [mm/pixel]'
+        description: 'Default pixel spacing [mm/pixel] (overridden by cases_config_json or metadata.json)'
         required: true
         default: '1.0'
         type: string
       actual_power:
-        description: 'Actual generator power [W] (optional, defaults to abacus)'
+        description: 'Default generator power [W] (optional, defaults to abacus)'
         required: false
         default: ''
         type: string
       actual_time:
-        description: 'Actual ablation duration [min] (optional, defaults to abacus)'
+        description: 'Default ablation time [min] (optional, defaults to abacus)'
+        required: false
+        default: ''
+        type: string
+      cases_config_json:
+        description: 'Optional per-case JSON (e.g. {"Patient_01":{"probe":"PR","actual_power":65,"actual_time":8}})'
         required: false
         default: ''
         type: string
@@ -80,12 +86,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt gdown
 
-      - name: Fetch Masks (Google Drive Secret or GitHub Folder)
+      - name: Prepare Patient Masks (Google Drive Secret, Dummy Data, or GitHub Folder)
         id: prep
         env:
           GDRIVE_URL: ${{ secrets.GDRIVE_CASES_URL }}
         run: |
-          if [ "${{ inputs.source_mode }}" == "gdrive_secret" ]; then
+          if [ "${{ inputs.source_mode }}" == "generate_dummy_test_data" ]; then
+            python src/mwa_clinical_calib.py --make-dummy dummy_cases
+            echo "target_dir=dummy_cases" >> $GITHUB_OUTPUT
+          elif [ "${{ inputs.source_mode }}" == "gdrive_secret" ]; then
             if [ -z "$GDRIVE_URL" ]; then
               echo "Error: GDRIVE_CASES_URL secret is empty or not set."
               exit 1
@@ -98,6 +107,8 @@ jobs:
           fi
 
       - name: Run Single or Batch Calibration & Simulation
+        env:
+          CASES_JSON: ${{ inputs.cases_config_json }}
         run: |
           EXTRA_ARGS=""
           if [ -n "${{ inputs.actual_power }}" ]; then
@@ -106,18 +117,28 @@ jobs:
           if [ -n "${{ inputs.actual_time }}" ]; then
             EXTRA_ARGS="$EXTRA_ARGS --actual-time ${{ inputs.actual_time }}"
           fi
+          if [ -n "$CASES_JSON" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --cases-json '$CASES_JSON'"
+          fi
 
-          python src/mwa_clinical_calib.py \
-            --batch-dir "${{ steps.prep.outputs.target_dir }}" \
-            --probe "${{ inputs.probe }}" \
-            --organ "${{ inputs.organ }}" \
+          eval python src/mwa_clinical_calib.py \
+            --batch-dir "\"${{ steps.prep.outputs.target_dir }}\"" \
+            --probe "\"${{ inputs.probe }}\"" \
+            --organ "\"${{ inputs.organ }}\"" \
             --margin ${{ inputs.margin }} \
             --px-mm ${{ inputs.px_mm }} \
             $EXTRA_ARGS \
             --out clinical_calib_out
 
+      - name: Upload Dummy Input Folders (if generated)
+        if: inputs.source_mode == 'generate_dummy_test_data'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-dummy-input-folders
+          path: dummy_cases/
+
       - name: Upload Calibration & Cohort Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: clinical-cohort-${{ inputs.probe }}-margin${{ inputs.margin }}
+          name: clinical-cohort-${{ inputs.source_mode }}
           path: clinical_calib_out/
