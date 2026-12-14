@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       probe:
-        description: 'Sonde NeuWave™ (PR/PR_XT/PRS_15 = 17G | PRS_35/LK/LK_XT/LN/SR = 15G)'
+        description: 'NeuWave™ Probe (PR/PR_XT/PRS_15 = 17G | PRS_35/LK/LK_XT/LN/SR = 15G)'
         required: true
         default: 'PR'
         type: choice
@@ -18,7 +18,7 @@ on:
           - LN
           - SR
       organ:
-        description: 'Organe cible'
+        description: 'Target Organ'
         required: true
         default: 'liver'
         type: choice
@@ -26,17 +26,18 @@ on:
           - liver
           - kidney
           - lung
-      needles:
-        description: "Nombre d'aiguilles (1, 2 ou 3)"
+      needles_mode:
+        description: 'Needles to run (all = 1, 2, and 3 in parallel)'
         required: true
-        default: '2'
+        default: 'all'
         type: choice
         options:
+          - 'all'
           - '1'
           - '2'
           - '3'
       margin:
-        description: 'Marge de sécurité hors structures à risque (5 ou 10 mm)'
+        description: 'Safety margin outside vital structures (5 or 10 mm)'
         required: true
         default: '5.0'
         type: choice
@@ -49,19 +50,37 @@ on:
         default: 'fixed,random,opt_placement,opt_params,opt_both'
         type: string
       n_patients:
-        description: 'Nombre de patients Monte Carlo'
+        description: 'Number of Monte Carlo patients'
         required: true
-        default: '20'
+        default: '100'
         type: string
       seed:
-        description: 'Seed pour la figure de démonstration'
+        description: 'Seed for demo figure'
         required: true
         default: '29'
         type: string
 
 jobs:
-  run-neuwave:
+  prepare-matrix:
     runs-on: ubuntu-latest
+    outputs:
+      needles_list: ${{ steps.set-matrix.outputs.needles_list }}
+    steps:
+      - id: set-matrix
+        run: |
+          if [ "${{ inputs.needles_mode }}" == "all" ]; then
+            echo 'needles_list=[1, 2, 3]' >> $GITHUB_OUTPUT
+          else
+            echo 'needles_list=[${{ inputs.needles_mode }}]' >> $GITHUB_OUTPUT
+          fi
+
+  run-neuwave:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        needles: ${{ fromJson(needs.prepare-matrix.outputs.needles_list) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -76,34 +95,35 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run NeuWave Demo & Figures
+      - name: Run NeuWave Demo & Figures (${{ matrix.needles }} needle(s))
         run: |
           python src/mwa_neuwave.py demo \
             --probe "${{ inputs.probe }}" \
             --organ "${{ inputs.organ }}" \
-            --needles ${{ inputs.needles }} \
+            --needles ${{ matrix.needles }} \
             --margin ${{ inputs.margin }} \
             --arms "${{ inputs.arms }}" \
             --seed ${{ inputs.seed }} \
             --plots \
-            --out results_neuwave
+            --out results_neuwave_${{ matrix.needles }}n
 
-      - name: Run NeuWave Monte Carlo & CSV Summary
+      - name: Run NeuWave Monte Carlo (${{ matrix.needles }} needle(s), 4 cores)
         run: |
           python src/mwa_neuwave.py montecarlo \
             --probe "${{ inputs.probe }}" \
             --organ "${{ inputs.organ }}" \
-            --needles ${{ inputs.needles }} \
+            --needles ${{ matrix.needles }} \
             --margin ${{ inputs.margin }} \
             --arms "${{ inputs.arms }}" \
             --n ${{ inputs.n_patients }} \
-            --out results_neuwave
+            --jobs 4 \
+            --out results_neuwave_${{ matrix.needles }}n
           python src/mwa_test.py export-summary \
-            --trials results_neuwave/montecarlo_trials.json \
-            --out results_neuwave/summary_csv
+            --trials results_neuwave_${{ matrix.needles }}n/montecarlo_trials.json \
+            --out results_neuwave_${{ matrix.needles }}n/summary_csv
 
-      - name: Upload NeuWave Artifacts
+      - name: Upload NeuWave Artifacts (${{ matrix.needles }} needle(s))
         uses: actions/upload-artifact@v4
         with:
-          name: neuwave-${{ inputs.probe }}-${{ inputs.needles }}aig-marge${{ inputs.margin }}
-          path: results_neuwave/
+          name: neuwave-${{ inputs.probe }}-${{ matrix.needles }}needles-margin${{ inputs.margin }}
+          path: results_neuwave_${{ matrix.needles }}n/
