@@ -65,17 +65,37 @@ base.GAUGE_OD_MM = NEUWAVE_GAUGE_OD_MM
 NEUWAVE_SLICE_SCALE = 0.235     # puissance 2-D = puissance abaque x NEUWAVE_SLICE_SCALE (remplace 0.045)
 NEUWAVE_AY = float(base.AX)     # motif isotrope : demi-largeur = demi-largeur axiale (ancien : 0.426 ; mwa_test : 0.85)
 NEUWAVE_DELTA_MM = 8.0          # longueur d'atténuation du motif (mwa_test : 14.0)
-NEUWAVE_CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "neuwave_calib_iso.json")
-if os.path.exists(NEUWAVE_CALIB_FILE):
-    with open(NEUWAVE_CALIB_FILE) as _f:
-        _c = json.load(_f)
-    NEUWAVE_SLICE_SCALE = float(_c.get("scale", NEUWAVE_SLICE_SCALE))
-    NEUWAVE_AY = float(_c.get("AY", NEUWAVE_AY))
-    NEUWAVE_DELTA_MM = float(_c.get("DELTA", NEUWAVE_DELTA_MM))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_CALIB_ALL = {}
+_CALIB_SOURCE = None
+for _fname in ("neuwave_calib_iso_all.json", "neuwave_calib_iso.json"):
+    _path = os.path.join(_HERE, _fname)
+    if os.path.exists(_path):
+        with open(_path) as _f:
+            _c = json.load(_f)
+        NEUWAVE_SLICE_SCALE = float(_c.get("scale", NEUWAVE_SLICE_SCALE))
+        NEUWAVE_AY = float(_c.get("AY", NEUWAVE_AY))
+        NEUWAVE_DELTA_MM = float(_c.get("DELTA", NEUWAVE_DELTA_MM))
+        _CALIB_ALL = _c.get("calibrations", {})
+        _CALIB_SOURCE = _fname
+        break
 else:
-    warnings.warn("neuwave_calib_iso.json absent : SLICE_SCALE/DELTA = ancien ajustement longitudinal, "
+    warnings.warn("neuwave_calib_iso_all.json / neuwave_calib_iso.json absent : SLICE_SCALE/DELTA = ancien ajustement longitudinal, "
                   "à remplacer par la recalibration isotrope (diamètre D).", RuntimeWarning)
 base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM   # init_norm() renormalise G_VOL avec ces valeurs
+
+
+def apply_probe_organ_calibration(probe_type: str, organ: str) -> None:
+    """Charge (scale, AY, DELTA) propres au couple (probe_type, organ) depuis neuwave_calib_iso_all.json si disponible."""
+    global NEUWAVE_SLICE_SCALE, NEUWAVE_AY, NEUWAVE_DELTA_MM
+    entry = _CALIB_ALL.get(probe_type, {}).get(organ)
+    if entry is not None:
+        NEUWAVE_SLICE_SCALE = float(entry["scale"])
+        NEUWAVE_AY = float(entry["AY"])
+        NEUWAVE_DELTA_MM = float(entry["DELTA"])
+        base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM
+    elif _CALIB_ALL:
+        warnings.warn(f"Calibration absente pour ({probe_type}, {organ}) dans {_CALIB_SOURCE} ; valeurs par défaut conservées.", RuntimeWarning)
 # Régularisation de l'optimiseur (opt_placement / opt_both) : évite les déplacements inutiles,
 # les permutations d'aiguilles identiques et la dérive vers le vaisseau.
 OPT_REG = dict(
@@ -159,6 +179,7 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
     if cfg.organ not in spec["organs"]:
         raise ValueError(f"Sonde {probe_type} incompatible avec {cfg.organ}")
     cfg.gauge = spec["gauge"]
+    apply_probe_organ_calibration(probe_type, cfg.organ)
     base.init_norm(cfg)
 
     pt = base.make_patient(seed, cfg)
@@ -794,6 +815,7 @@ def main():
         resolve_power_factor(pt, cfg, args.needles, args.power_factor)         # [P]
         ab = pt.abacus
         print(f"=== NeuWave™ {ab['probe']} ({ab['gauge']}G) | Organ: {cfg.organ} | {args.needles} needle(s) | Margin: {cfg.margin_mm} mm ===")
+        print(f"Calibration ({_CALIB_SOURCE or 'fallback'}): scale={NEUWAVE_SLICE_SCALE:.5f} | AY={NEUWAVE_AY:.2f} | DELTA={NEUWAVE_DELTA_MM:.2f} mm")
         print(f"Selected abacus: {ab['power_w']:.0f} W for {ab['time_min']} min "
               f"(expected {ab['len_cm']}x{ab['diam_cm']} cm vs target {ab['target_len_cm']}x{ab['target_diam_cm']} cm)")
         print(f"Power factor [P]: x{pt.power_factor:.2f} -> {ab['power_w'] * pt.power_factor:.0f} W per needle"

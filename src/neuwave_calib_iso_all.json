@@ -1,0 +1,275 @@
+{
+  "scale": 0.1525,
+  "AY": 1.35,
+  "DELTA": 2.8219,
+  "default": "PR/liver",
+  "mode": "isotropic_transverse_diameter",
+  "source": "US_ETH_NEUW_222856.2R1_Ablation-Procedure-Planning_2.13.26.pdf",
+  "calibrations": {
+    "PR": {
+      "liver": {
+        "scale": 0.1525,
+        "AY": 1.35,
+        "DELTA": 2.8219,
+        "gauge": 17,
+        "n_points": 10,
+        "rms_log_err": 0.092095,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 4.6,
+            "model_diam_cm": 4.59
+          },
+          {
+            "needles": 3,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 5.3,
+            "model_diam_cm": 5.13
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.17775,
+        "AY": 1.35,
+        "DELTA": 2.0227,
+        "gauge": 17,
+        "n_points": 10,
+        "rms_log_err": 0.101372,
+        "multi_validation": []
+      },
+      "lung": {
+        "scale": 0.042936,
+        "AY": 1.35,
+        "DELTA": 2.2453,
+        "gauge": 17,
+        "n_points": 10,
+        "rms_log_err": 0.186984,
+        "multi_validation": []
+      }
+    },
+    "PR_XT": {
+      "liver": {
+        "scale": 0.136063,
+        "AY": 1.35,
+        "DELTA": 3.0516,
+        "gauge": 17,
+        "n_points": 10,
+        "rms_log_err": 0.115297,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 4.7,
+            "model_diam_cm": 4.86
+          },
+          {
+            "needles": 3,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 5.2,
+            "model_diam_cm": 5.39
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.152,
+        "AY": 1.35,
+        "DELTA": 2.85,
+        "gauge": 17,
+        "n_points": 10,
+        "rms_log_err": 0.124036,
+        "multi_validation": []
+      }
+    },
+    "PRS_15": {
+      "liver": {
+        "scale": 0.148401,
+        "AY": 1.35,
+        "DELTA": 2.0115,
+        "gauge": 17,
+        "n_points": 20,
+        "rms_log_err": 0.080739,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 80,
+            "time_min": 10,
+            "abacus_diam_cm": 4.4,
+            "model_diam_cm": 4.76
+          },
+          {
+            "needles": 3,
+            "power_w": 80,
+            "time_min": 10,
+            "abacus_diam_cm": 4.9,
+            "model_diam_cm": 5.27
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.118243,
+        "AY": 1.35,
+        "DELTA": 2.0104,
+        "gauge": 17,
+        "n_points": 20,
+        "rms_log_err": 0.13195,
+        "multi_validation": []
+      }
+    },
+    "PRS_35": {
+      "liver": {
+        "scale": 0.099238,
+        "AY": 1.35,
+        "DELTA": 2.9121,
+        "gauge": 15,
+        "n_points": 18,
+        "rms_log_err": 0.13414,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 110,
+            "time_min": 10,
+            "abacus_diam_cm": 5.0,
+            "model_diam_cm": 5.04
+          },
+          {
+            "needles": 3,
+            "power_w": 80,
+            "time_min": 10,
+            "abacus_diam_cm": 5.6,
+            "model_diam_cm": 5.37
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.094609,
+        "AY": 1.35,
+        "DELTA": 3.0645,
+        "gauge": 15,
+        "n_points": 18,
+        "rms_log_err": 0.15504,
+        "multi_validation": []
+      }
+    },
+    "LK": {
+      "liver": {
+        "scale": 0.08125,
+        "AY": 1.35,
+        "DELTA": 3.0469,
+        "gauge": 15,
+        "n_points": 7,
+        "rms_log_err": 0.045918,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 95,
+            "time_min": 10,
+            "abacus_diam_cm": 4.8,
+            "model_diam_cm": 4.87
+          },
+          {
+            "needles": 3,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 5.0,
+            "model_diam_cm": 5.14
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.062812,
+        "AY": 1.35,
+        "DELTA": 5.8031,
+        "gauge": 15,
+        "n_points": 8,
+        "rms_log_err": 0.073832,
+        "multi_validation": []
+      }
+    },
+    "LK_XT": {
+      "liver": {
+        "scale": 0.060305,
+        "AY": 1.35,
+        "DELTA": 4.5149,
+        "gauge": 15,
+        "n_points": 5,
+        "rms_log_err": 0.038244,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 95,
+            "time_min": 10,
+            "abacus_diam_cm": 4.9,
+            "model_diam_cm": 4.89
+          },
+          {
+            "needles": 3,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 5.3,
+            "model_diam_cm": 5.09
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.1215,
+        "AY": 1.35,
+        "DELTA": 2.55,
+        "gauge": 15,
+        "n_points": 7,
+        "rms_log_err": 0.066637,
+        "multi_validation": []
+      }
+    },
+    "LN": {
+      "lung": {
+        "scale": 0.03875,
+        "AY": 1.35,
+        "DELTA": 3.0188,
+        "gauge": 15,
+        "n_points": 2,
+        "rms_log_err": 0.026671,
+        "multi_validation": []
+      }
+    },
+    "SR": {
+      "liver": {
+        "scale": 0.144484,
+        "AY": 1.35,
+        "DELTA": 3.0234,
+        "gauge": 15,
+        "n_points": 5,
+        "rms_log_err": 0.04497,
+        "multi_validation": [
+          {
+            "needles": 2,
+            "power_w": 95,
+            "time_min": 10,
+            "abacus_diam_cm": 5.1,
+            "model_diam_cm": 5.21
+          },
+          {
+            "needles": 3,
+            "power_w": 65,
+            "time_min": 10,
+            "abacus_diam_cm": 5.2,
+            "model_diam_cm": 5.47
+          }
+        ]
+      },
+      "kidney": {
+        "scale": 0.105,
+        "AY": 1.35,
+        "DELTA": 2.85,
+        "gauge": 15,
+        "n_points": 5,
+        "rms_log_err": 0.046278,
+        "multi_validation": []
+      }
+    }
+  }
+}
