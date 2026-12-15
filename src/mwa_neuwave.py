@@ -24,13 +24,26 @@ Corrections appliquées :
        vaisseau) au lieu d'être identique à FIXED. Tirage 0 inchangé pour >= 2 aiguilles.
   [D]  abaques (fusion édition DeepSeek) : sonde PRS_35 (15G) ajoutée, PRS_15 rein et LK foie mis à jour.
 
+  [K]  calibration ex vivo sur l'abaque NeuWave PR foie : SLICE_SCALE 0.045 -> 0.235, AY 0.85 -> 0.426,
+       DELTA 14 -> 8 mm (surcharge locale de mwa_test, qui reste inchangé).
+
+  [I]  plan de coupe TRANSVERSAL : les aiguilles sont parallèles et perpendiculaires au plan simulé (ce sont des
+       points), donc motif d'antenne ISOTROPE (AY = AX), calibration ex vivo sur le seul diamètre D de l'abaque
+       (la longueur L de l'abaque est hors plan). Le placement en ligne / triangle du bras fixed est correct tel quel.
+       SLICE_SCALE / AY / DELTA sont lus dans neuwave_calib_iso.json s'il existe (sortie de la recalibration).
+  [P]  puissance réduite si besoin : --power-factor {auto|x}. Un facteur global f (appliqué à tous les bras d'un patient)
+       multiplie la puissance de l'abaque. 'auto' choisit f dans POWER_FACTORS via le bras fixed : couverture de la marge
+       >= 95 %, pas d'interlock, zone d'ablation (Om >= 1) ne touchant pas le bord de la grille patient (64 mm, trop
+       étroite pour les zones multi-sondes), puis moindres dégâts sains. L'abaque 2-3 sondes est surdimensionné pour les
+       tumeurs synthétiques : réduire P limite l'ablation hors cible.
+
 Non modifié (signalé) :
   - duty_levels = (0.5, 0.75, 1.0).
   - pt.pf_plan = 1.0 (restaurer exigerait plan_two_probes).
   - opt_placement non désactivé.
 """
 from __future__ import annotations
-import argparse, json, os
+import argparse, json, os, warnings
 import numpy as np
 from scipy import ndimage as ndi
 import mwa_test as base
@@ -41,6 +54,28 @@ NEUWAVE_GAUGE_OD_MM = {
     15: 1.83,   # PRS_35, LK, LK_XT, LN, SR
 }
 base.GAUGE_OD_MM = NEUWAVE_GAUGE_OD_MM
+
+# [K] Calibration ex vivo sur l'abaque NeuWave(TM) PR foie (w = 0, sans vaisseau, 65 W, 1 sonde 2-10 min).
+#     Ajustés par moindres carrés sur le log des rapports (L, D) modèle/abaque aux 5 durées, puis VALIDÉS
+#     (non ajustés) sur 2 et 3 sondes et sur PRS_15 / PRS_35 / LK foie.  Voir neuwave_exvivo_check.py.
+#     mwa_test.py n'est PAS modifié : les paramètres du motif d'antenne sont surchargés ici uniquement.
+#     [I] Plan transversal (aiguilles = points) : motif isotrope AY = AX, ajustement sur le diamètre D seul.
+#         ATTENTION : SLICE_SCALE et DELTA ci-dessous sont les valeurs de l'ancien ajustement LONGITUDINAL (0.235 / 8.0)
+#         tant que neuwave_calib_iso.json (clés scale, AY, DELTA ; issu de la recalibration isotrope) est absent.
+NEUWAVE_SLICE_SCALE = 0.235     # puissance 2-D = puissance abaque x NEUWAVE_SLICE_SCALE (remplace 0.045)
+NEUWAVE_AY = float(base.AX)     # motif isotrope : demi-largeur = demi-largeur axiale (ancien : 0.426 ; mwa_test : 0.85)
+NEUWAVE_DELTA_MM = 8.0          # longueur d'atténuation du motif (mwa_test : 14.0)
+NEUWAVE_CALIB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "neuwave_calib_iso.json")
+if os.path.exists(NEUWAVE_CALIB_FILE):
+    with open(NEUWAVE_CALIB_FILE) as _f:
+        _c = json.load(_f)
+    NEUWAVE_SLICE_SCALE = float(_c.get("scale", NEUWAVE_SLICE_SCALE))
+    NEUWAVE_AY = float(_c.get("AY", NEUWAVE_AY))
+    NEUWAVE_DELTA_MM = float(_c.get("DELTA", NEUWAVE_DELTA_MM))
+else:
+    warnings.warn("neuwave_calib_iso.json absent : SLICE_SCALE/DELTA = ancien ajustement longitudinal, "
+                  "à remplacer par la recalibration isotrope (diamètre D).", RuntimeWarning)
+base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM   # init_norm() renormalise G_VOL avec ces valeurs
 # Régularisation de l'optimiseur (opt_placement / opt_both) : évite les déplacements inutiles,
 # les permutations d'aiguilles identiques et la dérive vers le vaisseau.
 OPT_REG = dict(
@@ -145,6 +180,7 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
     _, t_min, p_w, len_cm, diam_cm = best
     cfg.power_w = float(p_w)
     cfg.t_end_s = float(t_min * 60.0)
+    pt.power_factor = 1.0
     pt.abacus = dict(
         probe=probe_type, gauge=cfg.gauge, needles=needles,
         time_min=int(t_min), power_w=float(p_w), len_cm=len_cm, diam_cm=diam_cm,
@@ -154,6 +190,57 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
     )
     return pt, morph
   
+# [P] facteurs de réduction de puissance essayés par le mode 'auto' (1.0 = puissance de l'abaque)
+POWER_FACTORS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4)
+POWER_COV_FLOOR = 0.95
+
+
+def _touches_border(Om) -> bool:
+    m = Om >= 1.0
+    return bool(m[0, :].any() or m[-1, :].any() or m[:, 0].any() or m[:, -1].any())
+
+
+def choose_power_factor(pt, cfg: base.Config, needles: int, cov_floor: float = POWER_COV_FLOOR) -> float:
+    """[P] Choisit le facteur de puissance f via le bras fixed (même f pour tous les bras du patient).
+    Retenus : pas d'interlock et zone d'ablation hors bord de grille. Parmi eux : couverture de marge >= cov_floor
+    avec dégâts sains minimaux (à égalité, f le plus grand) ; sinon meilleure couverture ; sinon f minimal."""
+    trials = []
+    for f in POWER_FACTORS:
+        pt.power_factor = f
+        r = run_arm_neuwave_3d_ready(pt, cfg, "fixed", needles)
+        m = r["metrics"]
+        ok = (not m["shutdown"]) and (not _touches_border(r["Om"]))
+        trials.append((f, float(m["target_cov"]), float(m["healthy_dmg"]), ok))
+    feas = [t for t in trials if t[3]]
+    good = [t for t in feas if t[1] >= cov_floor]
+    if good:
+        best = min(good, key=lambda t: (round(t[2], 6), -t[0]))
+    elif feas:
+        best = max(feas, key=lambda t: (t[1], t[0]))
+    else:
+        best = trials[-1]
+    pt.power_factor_trials = [dict(f=t[0], target_cov=t[1], healthy_dmg=t[2], ok=t[3]) for t in trials]
+    pt.power_factor = float(best[0])
+    return pt.power_factor
+
+
+def resolve_power_factor(pt, cfg: base.Config, needles: int, spec) -> float:
+    """[P] spec : 'auto' ou un nombre (facteur fixe, ex. 0.7)."""
+    if str(spec).lower() == "auto":
+        return choose_power_factor(pt, cfg, needles)
+    pt.power_factor = float(spec)
+    return pt.power_factor
+
+
+def _pf_arg(x):
+    if str(x).lower() == "auto":
+        return "auto"
+    v = float(x)
+    if not (0.0 < v <= 1.5):
+        raise argparse.ArgumentTypeError("--power-factor : 'auto' ou un nombre dans ]0, 1.5]")
+    return v
+
+
 def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, draw: int = 0):
     """
     - N1 identique dans toutes les configurations.
@@ -413,9 +500,9 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
 def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False, draw: int = 0):
     is_opt = mode.startswith("opt_")
     ab = pt.abacus
-    power_base_w = float(ab["power_w"])
+    power_base_w = float(ab["power_w"]) * float(getattr(pt, "power_factor", 1.0))   # [P] puissance réduite si besoin
     t_end_s = float(ab["time_min"] * 60.0)
-    SLICE_SCALE = 0.045
+    SLICE_SCALE = NEUWAVE_SLICE_SCALE   # [K] calibré ex vivo (était 0.045)
 
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles, draw=draw)
     probes = [p.copy() for p in init_pts]
@@ -653,9 +740,10 @@ def plot_neuwave_results(pt, cfg, results, outdir):
     plt.close(fig)
   
 def _mc_single_patient(task):
-    s, organ, margin, err_scale, probe, needles, arms = task
+    s, organ, margin, err_scale, probe, needles, arms, pf_spec = task
     cfg = base.Config(organ=organ, margin_mm=margin, err_scale=err_scale)
     pt, _ = select_abacus_and_patient(s, cfg, probe, needles)
+    resolve_power_factor(pt, cfg, needles, pf_spec)                         # [P]
     mets = {}
     for nm in arms:
         m = run_arm_neuwave_3d_ready(pt, cfg, nm, needles)["metrics"]
@@ -667,6 +755,7 @@ def _mc_single_patient(task):
         tumour_area_mm2=float(pt.rg.tumour.sum()),
         target_shift_mm=pt.target_shift_mm,
         abacus=ab_clean,
+        power_factor=float(pt.power_factor),
     )
     return (s, mets, info)
 
@@ -684,6 +773,9 @@ def main():
         p.add_argument("--arms", default="fixed,random,opt_placement,opt_params,opt_both")
         p.add_argument("--err-scale", dest="err_scale", type=float, default=1.0)
         p.add_argument("--out", default="neuwave_out")
+        p.add_argument("--power-factor", dest="power_factor", type=_pf_arg, default="auto",
+                       help="[P] facteur sur la puissance de l'abaque : 'auto' (réduit si besoin pour tenir la marge, "
+                            "sans interlock ni saturation de grille) ou un nombre (ex. 0.7)")
         if name == "demo":
             p.add_argument("--seed", type=int, default=29)
             p.add_argument("--plots", action="store_true")
@@ -699,10 +791,14 @@ def main():
     if args.cmd == "demo":
         cfg = base.Config(organ=args.organ, margin_mm=args.margin, err_scale=args.err_scale)
         pt, _ = select_abacus_and_patient(args.seed, cfg, args.probe, args.needles)
+        resolve_power_factor(pt, cfg, args.needles, args.power_factor)         # [P]
         ab = pt.abacus
         print(f"=== NeuWave™ {ab['probe']} ({ab['gauge']}G) | Organ: {cfg.organ} | {args.needles} needle(s) | Margin: {cfg.margin_mm} mm ===")
         print(f"Selected abacus: {ab['power_w']:.0f} W for {ab['time_min']} min "
               f"(expected {ab['len_cm']}x{ab['diam_cm']} cm vs target {ab['target_len_cm']}x{ab['target_diam_cm']} cm)")
+        print(f"Power factor [P]: x{pt.power_factor:.2f} -> {ab['power_w'] * pt.power_factor:.0f} W per needle"
+              + (f" | trials {[(t['f'], round(t['target_cov'], 2), t['ok']) for t in pt.power_factor_trials]}"
+                 if hasattr(pt, 'power_factor_trials') else ""))
         results = {}
         for nm in arms:
             if nm == "random" and args.random_draws > 1:
@@ -726,7 +822,7 @@ def main():
 
     elif args.cmd == "montecarlo":
         tasks = [
-            (s, args.organ, args.margin, args.err_scale, args.probe, args.needles, arms)
+            (s, args.organ, args.margin, args.err_scale, args.probe, args.needles, arms, args.power_factor)
             for s in range(1, args.n + 1)
         ]
         if args.jobs > 1:
