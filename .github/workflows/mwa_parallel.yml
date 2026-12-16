@@ -1,8 +1,6 @@
 name: Parallel MWA Grayscale CT/CBCT Simulator
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       organ:
