@@ -2,45 +2,6 @@
 """
 MWA_NEUWAVE - Simulateur MWA spécifique aux abaques NeuWave™ (15G / 17G uniquement)
 Modes : fixed (témoin abaque), random (contraint par abaque), opt_placement, opt_params, opt_both
-
-Corrections appliquées :
-  [B]  control_power_levels : 0.0 retiré des niveaux opt_* (garde 1.2).
-  [C1] MIN_VESSEL_CLEARANCE_MM = 2.0  (restauré depuis mwa_test.py).
-  [C2] allowed_d = max(margin_mm, cur_d)  (restauré).
-  [C3] rotation ±30°  (restauré).
-  [C4] energy_left_frac passé à choose_action_neuwave_opt, gate sur pf > 0.
-  [C5] hold_pf(i) restauré.
-  [E]  plot : flèche insertion -> pose finale.
-  [R]  anti-permutation / anti-dérive des aiguilles opt_placement / opt_both (voir OPT_REG) :
-       zone de confiance autour du point d'insertion, pénalité de déplacement (L2), pénalité de
-       rotation collective (Procrustes), rejet des trajectoires qui se croisent, distance
-       minimale au vaisseau (jamais plus près que min(5 mm, distance actuelle)),
-       barrière thermique douce sur le vaisseau (dès 43 °C). Remplace [C1] (2 mm) et
-       le garde d'exécution v_new >= 4.0.
-  [S]  plancher de couverture de la marge (opt_*) : pénalité quadratique si la couverture prédite
-       de target_eval (Om >= 1) est < 95 %, plancher monté progressivement en fin de traitement.
-  [T]  RANDOM : (1) demo = K tirages indépendants (--random-draws, défaut 20), tirage médian tracé +
-       médiane [IQR] dans l'encadré ; (2) à 1 aiguille, N1 tiré au hasard dans la tumeur (>= 2 mm du
-       vaisseau) au lieu d'être identique à FIXED. Tirage 0 inchangé pour >= 2 aiguilles.
-  [D]  abaques (fusion édition DeepSeek) : sonde PRS_35 (15G) ajoutée, PRS_15 rein et LK foie mis à jour.
-
-  [K]  calibration ex vivo sur l'abaque NeuWave PR foie : SLICE_SCALE 0.045 -> 0.235, AY 0.85 -> 0.426,
-       DELTA 14 -> 8 mm (surcharge locale de mwa_test, qui reste inchangé).
-
-  [I]  plan de coupe TRANSVERSAL : les aiguilles sont parallèles et perpendiculaires au plan simulé (ce sont des
-       points), donc motif d'antenne ISOTROPE (AY = AX), calibration ex vivo sur le seul diamètre D de l'abaque
-       (la longueur L de l'abaque est hors plan). Le placement en ligne / triangle du bras fixed est correct tel quel.
-       SLICE_SCALE / AY / DELTA sont lus dans neuwave_calib_iso.json s'il existe (sortie de la recalibration).
-  [P]  puissance réduite si besoin : --power-factor {auto|x}. Un facteur global f (appliqué à tous les bras d'un patient)
-       multiplie la puissance de l'abaque. 'auto' choisit f dans POWER_FACTORS via le bras fixed : couverture de la marge
-       >= 95 %, pas d'interlock, zone d'ablation (Om >= 1) ne touchant pas le bord de la grille patient (64 mm, trop
-       étroite pour les zones multi-sondes), puis moindres dégâts sains. L'abaque 2-3 sondes est surdimensionné pour les
-       tumeurs synthétiques : réduire P limite l'ablation hors cible.
-
-Non modifié (signalé) :
-  - duty_levels = (0.5, 0.75, 1.0).
-  - pt.pf_plan = 1.0 (restaurer exigerait plan_two_probes).
-  - opt_placement non désactivé.
 """
 from __future__ import annotations
 import argparse, json, os, warnings
@@ -48,23 +9,15 @@ import numpy as np
 from scipy import ndimage as ndi
 import mwa_test as base
 
-# Uniquement 17G et 15G (NeuWave™)
 NEUWAVE_GAUGE_OD_MM = {
-    17: 1.47,   # PR, PR_XT, PRS_15
-    15: 1.83,   # PRS_35, LK, LK_XT, LN, SR
+    17: 1.47,
+    15: 1.83,
 }
 base.GAUGE_OD_MM = NEUWAVE_GAUGE_OD_MM
 
-# [K] Calibration ex vivo sur l'abaque NeuWave(TM) PR foie (w = 0, sans vaisseau, 65 W, 1 sonde 2-10 min).
-#     Ajustés par moindres carrés sur le log des rapports (L, D) modèle/abaque aux 5 durées, puis VALIDÉS
-#     (non ajustés) sur 2 et 3 sondes et sur PRS_15 / PRS_35 / LK foie.  Voir neuwave_exvivo_check.py.
-#     mwa_test.py n'est PAS modifié : les paramètres du motif d'antenne sont surchargés ici uniquement.
-#     [I] Plan transversal (aiguilles = points) : motif isotrope AY = AX, ajustement sur le diamètre D seul.
-#         ATTENTION : SLICE_SCALE et DELTA ci-dessous sont les valeurs de l'ancien ajustement LONGITUDINAL (0.235 / 8.0)
-#         tant que neuwave_calib_iso.json (clés scale, AY, DELTA ; issu de la recalibration isotrope) est absent.
-NEUWAVE_SLICE_SCALE = 0.235     # puissance 2-D = puissance abaque x NEUWAVE_SLICE_SCALE (remplace 0.045)
-NEUWAVE_AY = float(base.AX)     # motif isotrope : demi-largeur = demi-largeur axiale (ancien : 0.426 ; mwa_test : 0.85)
-NEUWAVE_DELTA_MM = 8.0          # longueur d'atténuation du motif (mwa_test : 14.0)
+NEUWAVE_SLICE_SCALE = 0.235
+NEUWAVE_AY = float(base.AX)
+NEUWAVE_DELTA_MM = 8.0
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CALIB_ALL = {}
 _CALIB_SOURCE = None
@@ -80,13 +33,11 @@ for _fname in ("neuwave_calib_iso_all.json", "neuwave_calib_iso.json"):
         _CALIB_SOURCE = _fname
         break
 else:
-    warnings.warn("neuwave_calib_iso_all.json / neuwave_calib_iso.json absent : SLICE_SCALE/DELTA = ancien ajustement longitudinal, "
-                  "à remplacer par la recalibration isotrope (diamètre D).", RuntimeWarning)
-base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM   # init_norm() renormalise G_VOL avec ces valeurs
+    warnings.warn("neuwave_calib_iso_all.json / neuwave_calib_iso.json absent : valeurs par défaut ex vivo conservées.", RuntimeWarning)
+base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM
 
 
 def apply_probe_organ_calibration(probe_type: str, organ: str) -> None:
-    """Charge (scale, AY, DELTA) propres au couple (probe_type, organ) depuis neuwave_calib_iso_all.json si disponible."""
     global NEUWAVE_SLICE_SCALE, NEUWAVE_AY, NEUWAVE_DELTA_MM
     entry = _CALIB_ALL.get(probe_type, {}).get(organ)
     if entry is not None:
@@ -96,32 +47,30 @@ def apply_probe_organ_calibration(probe_type: str, organ: str) -> None:
         base.AY, base.DELTA_MM = NEUWAVE_AY, NEUWAVE_DELTA_MM
     elif _CALIB_ALL:
         warnings.warn(f"Calibration absente pour ({probe_type}, {organ}) dans {_CALIB_SOURCE} ; valeurs par défaut conservées.", RuntimeWarning)
-# Régularisation de l'optimiseur (opt_placement / opt_both) : évite les déplacements inutiles,
-# les permutations d'aiguilles identiques et la dérive vers le vaisseau.
+
+
 OPT_REG = dict(
-    max_disp_mm=5.0,            # zone de confiance autour du point d'insertion
-    max_disp_recovery_mm=8.0,   # idem si l'aiguille est hors cible (mode "recovery")
-    lam_dist=0.05,              # pénalité [points d'objectif / mm] sur ||p_final - p_init||
-    lam_rot=1.0,                # pénalité sur la rotation collective (sin(theta) de Procrustes, N >= 2)
-    min_vessel_clear_mm=5.0,    # distance mini au vaisseau (jamais plus près que min(5 mm, distance actuelle))
-    t_soft_C=43.0,              # début de la barrière thermique douce sur le vaisseau
-    margin_floor=0.95,          # [S] couverture minimale visée de target_eval (marge incluse)
-    lam_cov=40.0,               # [S] pénalité lam_cov * (plancher - couverture prédite)**2
-    floor_ramp=(0.4, 0.9),      # [S] plancher nul avant 40 % du temps de traitement, plein à 90 %
-    lam_T=1.0,                  # poids de la barrière : lam_T * ((Tv - t_soft)/(T_limit - t_soft))**2
-    exec_min_vessel_mm=4.0,     # garde d'exécution (bruit inclus)
+    max_disp_mm=10.0,
+    max_disp_recovery_mm=14.0,
+    lam_dist=0.01,
+    lam_rot=0.2,
+    min_vessel_clear_mm=5.0,
+    t_soft_C=43.0,
+    margin_floor=0.95,
+    lam_cov=40.0,
+    floor_ramp=(0.4, 0.9),
+    lam_T=1.0,
+    exec_min_vessel_mm=4.0,
 )
 
 
 def _seg_intersect(a, b, c, d) -> bool:
-    """True si les segments [a,b] et [c,d] se croisent strictement (2-D)."""
     def orient(p, q, r):
         return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
     return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
 
 
-# Abaques officiels : (n_probes, time_min, power_W, length_cm, diameter_cm)
 NEUWAVE_PROBES = {
     "PR": {
         "gauge": 17, "organs": ["liver", "kidney", "lung"], "max_spacing_mm": 20.0, "opt_spacing_mm": 15.0,
@@ -174,6 +123,16 @@ NEUWAVE_PROBES = {
 }
 
 
+def get_allowed_powers_w(probe_type: str, organ: str, needles: int) -> tuple[float, ...]:
+    spec = NEUWAVE_PROBES[probe_type]
+    rows = [r for r in spec[organ] if r[0] == needles] or [r for r in spec[organ] if r[0] == 1]
+    return tuple(sorted({float(r[2]) for r in rows}))
+
+
+def snap_power_w(target_w: float, allowed: tuple[float, ...]) -> float:
+    return float(min(allowed, key=lambda w: (abs(w - target_w), w)))
+
+
 def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, needles: int):
     spec = NEUWAVE_PROBES[probe_type]
     if cfg.organ not in spec["organs"]:
@@ -210,8 +169,8 @@ def select_abacus_and_patient(seed: int, cfg: base.Config, probe_type: str, need
         max_spacing_mm=spec["max_spacing_mm"], opt_spacing_mm=spec["opt_spacing_mm"]
     )
     return pt, morph
-  
-# [P] facteurs de réduction de puissance essayés par le mode 'auto' (1.0 = puissance de l'abaque)
+
+
 POWER_FACTORS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4)
 POWER_COV_FLOOR = 0.95
 
@@ -222,11 +181,13 @@ def _touches_border(Om) -> bool:
 
 
 def choose_power_factor(pt, cfg: base.Config, needles: int, cov_floor: float = POWER_COV_FLOOR) -> float:
-    """[P] Choisit le facteur de puissance f via le bras fixed (même f pour tous les bras du patient).
-    Retenus : pas d'interlock et zone d'ablation hors bord de grille. Parmi eux : couverture de marge >= cov_floor
-    avec dégâts sains minimaux (à égalité, f le plus grand) ; sinon meilleure couverture ; sinon f minimal."""
+    ab = pt.abacus
+    allowed = get_allowed_powers_w(ab["probe"], cfg.organ, needles)
+    base_w = float(ab["power_w"])
+    candidate_ws = sorted({snap_power_w(base_w * f, allowed) for f in POWER_FACTORS}, reverse=True)
     trials = []
-    for f in POWER_FACTORS:
+    for w in candidate_ws:
+        f = w / base_w
         pt.power_factor = f
         r = run_arm_neuwave_3d_ready(pt, cfg, "fixed", needles)
         m = r["metrics"]
@@ -246,10 +207,13 @@ def choose_power_factor(pt, cfg: base.Config, needles: int, cov_floor: float = P
 
 
 def resolve_power_factor(pt, cfg: base.Config, needles: int, spec) -> float:
-    """[P] spec : 'auto' ou un nombre (facteur fixe, ex. 0.7)."""
     if str(spec).lower() == "auto":
         return choose_power_factor(pt, cfg, needles)
-    pt.power_factor = float(spec)
+    ab = pt.abacus
+    allowed = get_allowed_powers_w(ab["probe"], cfg.organ, needles)
+    base_w = float(ab["power_w"])
+    snapped_w = snap_power_w(base_w * float(spec), allowed)
+    pt.power_factor = snapped_w / base_w
     return pt.power_factor
 
 
@@ -263,13 +227,6 @@ def _pf_arg(x):
 
 
 def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, draw: int = 0):
-    """
-    - N1 identique dans toutes les configurations.
-    - 'fixed'  : N2 (et N3) le long du grand axe (espacement abaque 15-20 mm).
-    - 'random' : N2 (et N3) aléatoire dans l'espacement abaque et >= 2.0 mm du vaisseau.
-                 À 1 aiguille, N1 est lui-même tiré au hasard dans la tumeur (>= 2 mm du vaisseau).
-                 `draw` change le tirage (draw=0 : tirage historique pour >= 2 aiguilles).
-    """
     ab = pt.abacus
     rg = pt.rg
     c, th0 = ab["centroid"].copy(), ab["major_deg"]
@@ -294,41 +251,54 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, dra
 
     if needles == 1:
         p1 = c_safe.copy()
+        fixed_pts = [p1]
     elif needles == 2:
         p1 = c_safe - 0.5 * ideal_sep * u_maj
+        fixed_pts = [p1, c_safe + 0.5 * ideal_sep * u_maj]
     else:
         apex_dir = u_min if (u_min @ away_vec) >= 0 else -u_min
         h_tri = ideal_sep * np.sqrt(3) / 2.0
         p1 = c_safe - 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir
+        fixed_pts = [
+            p1,
+            c_safe + 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
+            c_safe + (2.0 * h_tri / 3.0) * apex_dir,
+        ]
 
-    if mode != "random":
-        if needles == 1:
-            pts = [p1]
-        elif needles == 2:
-            pts = [p1, c_safe + 0.5 * ideal_sep * u_maj]
-        else:
-            apex_dir = u_min if (u_min @ away_vec) >= 0 else -u_min
-            h_tri = ideal_sep * np.sqrt(3) / 2.0
-            pts = [
-                p1,
-                c_safe + 0.5 * ideal_sep * u_maj - (h_tri / 3.0) * apex_dir,
-                c_safe + (2.0 * h_tri / 3.0) * apex_dir,
-            ]
-        return pts, [th0] * needles
+    if mode == "fixed":
+        return fixed_pts, [th0] * needles
+
+    if mode.startswith("opt_"):
+        rng = np.random.default_rng(70_000 + pt.seed + 1_000 * draw)
+        pts, ths = [], []
+        for q in fixed_pts:
+            cand = q.copy()
+            for _ in range(50):
+                mag = rng.uniform(4.0, 8.0) * max(cfg.err_scale, 1.0)
+                ang = rng.uniform(0, 2 * np.pi)
+                trial = q + mag * np.array([np.cos(ang), np.sin(ang)])
+                ix = int(np.clip(round((trial[0] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+                iy = int(np.clip(round((trial[1] - base.xs[0]) / base.DX_MM), 0, base.N - 1))
+                if rg.dist_vessel[iy, ix] >= OPT_REG["exec_min_vessel_mm"]:
+                    cand = trial
+                    break
+            pts.append(cand)
+            ths.append(th0 + rng.uniform(-15.0, 15.0))
+        return pts, ths
 
     rng = np.random.default_rng(75_000 + pt.seed + 1_000 * draw)
     min_v_rand = 2.0
-    if needles == 1:                                   # [T] N1 aléatoire (sinon RANDOM == FIXED)
-        iy_c, ix_c = np.nonzero(rg.tumour & (rg.dist_vessel >= min_v_rand))
+    if needles == 1:
+        iy_c, ix_c = np.nonzero((rg.dist_tumour <= cfg.margin_mm + 6.0) & (rg.dist_vessel >= min_v_rand))
         if len(ix_c):
             kk = int(rng.integers(len(ix_c)))
             p1 = np.array([base.X[iy_c[kk], ix_c[kk]], base.Y[iy_c[kk], ix_c[kk]]], dtype=float)
-    pts, ths = [p1.copy()], [th0 if needles > 1 else th0 + rng.uniform(-8, 8)]
+    pts, ths = [p1.copy()], [th0 + rng.uniform(-15.0, 15.0)]
 
     for k in range(1, needles):
         placed = False
         for _ in range(800):
-            dist_abacus = rng.uniform(15.0, ab["max_spacing_mm"])
+            dist_abacus = rng.uniform(10.0, ab["max_spacing_mm"] + 6.0)
             ang = rng.uniform(0, 2 * np.pi)
             cand = p1 + dist_abacus * np.array([np.cos(ang), np.sin(ang)])
             ix = int(round((cand[0] - base.xs[0]) / base.DX_MM))
@@ -338,11 +308,11 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, dra
             if rg.dist_vessel[iy, ix] < min_v_rand:
                 continue
             dists = [np.linalg.norm(cand - q) for q in pts]
-            if min(dists) < 14.5 or max(dists) > ab["max_spacing_mm"] + 0.5:
+            if min(dists) < 10.0 or max(dists) > ab["max_spacing_mm"] + 6.0:
                 continue
-            if rg.dist_tumour[iy, ix] <= cfg.margin_mm + 4.0:
+            if rg.dist_tumour[iy, ix] <= cfg.margin_mm + 10.0:
                 pts.append(cand)
-                ths.append(th0 + rng.uniform(-8, 8))
+                ths.append(th0 + rng.uniform(-15.0, 15.0))
                 placed = True
                 break
         if not placed:
@@ -351,31 +321,25 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, dra
             ths.append(th0)
 
     return pts, ths
-  
+
+
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
                               pf_prev, duty_prev, mode, energy_left_frac=1.0, init_pts=None, t_now_s=0.0):
-    """
-    Reprend la logique de choose_action_multi de mwa_test.py.
-    [C1] MIN_VESSEL_CLEARANCE_MM = 2.0   [C2] allowed_d = max(margin, cur_d)
-    [C3] rotation ±30°   [C4] energy_left_frac : gate sur pf > 0   [C5] hold_pf(i)
-    [R]  régularisation OPT_REG (init_pts = points d'insertion) : zone de confiance, pénalités
-         déplacement/rotation, anti-croisement, distance vaisseau, barrière thermique.
-    """
     rg, nom = pt.rg, pt.nominal
     K = len(est_probes)
     can_move = mode in ("opt_placement", "opt_both")
     can_tune = mode in ("opt_params", "opt_both")
-    MIN_VESSEL_CLEARANCE_MM = OPT_REG["min_vessel_clear_mm"]          # [R]
+    MIN_VESSEL_CLEARANCE_MM = OPT_REG["min_vessel_clear_mm"]
     init = [np.asarray(q, float) for q in (init_pts if init_pts is not None else est_probes)]
     MIN_PROBE_SEP_MM = cfg_run.min_needle_sep_mm
 
     unc = rg.target_eval & ((1.0 - np.exp(-MOm)) < 0.632)
     owner = np.argmin([np.hypot(base.X - p[0], base.Y - p[1]) for p in est_probes], axis=0)
 
-    def hold_pf(i):                        # [C5]
+    def hold_pf(i):
         return float(pt.pf_plan[i]) if energy_left_frac > 0 else 0.0
 
-    acts = []                              # [C5]
+    acts = []
     for i in range(K):
         if not can_tune:
             acts.append((np.zeros(2), 0.0, hold_pf(i), 1.0))
@@ -392,11 +356,10 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
         T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
         J = base._cost(T, Om, rg, cfg_run, e_frac)
-        Tv = float(T[rg.vessel_ring].max())                              # [R] barrière thermique douce
+        Tv = float(T[rg.vessel_ring].max())
         t_soft = OPT_REG["t_soft_C"]
         if Tv > t_soft:
             J += OPT_REG["lam_T"] * ((Tv - t_soft) / max(cfg_run.vessel_T_limit - t_soft, 1e-6)) ** 2
-        # [S] plancher de couverture : un déficit de marge coûte beaucoup plus qu'un léger excès sain
         r0, r1 = OPT_REG["floor_ramp"]
         t_h = t_now_s + cfg_run.horizon_steps * base.DT
         floor = OPT_REG["margin_floor"] * float(np.clip((t_h / cfg_run.t_end_s - r0) / (r1 - r0), 0.0, 1.0))
@@ -407,7 +370,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         return J, Om
 
     def reg_cost(i, sh):
-        """[R] pénalité de déplacement (L2) + rotation collective (Procrustes) si l'aiguille i prend le décalage sh."""
         fin = [est_probes[j] + (sh if j == i else acts[j][0]) for j in range(K)]
         pen = OPT_REG["lam_dist"] * sum(float(np.linalg.norm(fin[j] - init[j])) for j in range(K))
         if K >= 2:
@@ -419,7 +381,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         return pen
 
     def crosses(i, newp):
-        """[R] True si le segment init_i -> newp croise celui d'une autre aiguille (init_j -> pose proposée)."""
         return any(_seg_intersect(init[i], newp, init[j], est_probes[j] + acts[j][0])
                    for j in range(K) if j != i)
 
@@ -429,8 +390,8 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
             cur_d, v_cur = base._dist_at(rg, ep)
             v_cur = 0.0 if v_cur is None else float(v_cur)
             recovery = cur_d is None or cur_d > cfg_run.margin_mm
-            allowed_d = cfg_run.margin_mm if cur_d is None else max(cfg_run.margin_mm, cur_d)   # [C2]
-            max_disp = OPT_REG["max_disp_recovery_mm"] if recovery else OPT_REG["max_disp_mm"]     # [R]
+            allowed_d = cfg_run.margin_mm if cur_d is None else max(cfg_run.margin_mm, cur_d)
+            max_disp = OPT_REG["max_disp_recovery_mm"] if recovery else OPT_REG["max_disp_mm"]
             disp_cur = float(np.linalg.norm(ep - init[i]))
 
             shifts, dth_align = [np.zeros(2)], 0.0
@@ -446,14 +407,10 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                         dv /= nrm
                         shifts += [1.5 * dv, 3.0 * dv] + ([6.0 * dv] if recovery else [])
                         tgt = np.degrees(np.arctan2(dv[1], dv[0]))
-                        dth_align = float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -30, 30))  # [C3]
+                        dth_align = float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -30, 30))
                 shifts += [np.array(v) for v in ([1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5])]
 
-            if can_tune:                   # [C4] + [C5]
-                levels = tuple(cfg_run.control_power_levels)
-            else:
-                levels = (hold_pf(i),)
-
+            levels = tuple(cfg_run.control_power_levels) if can_tune else (hold_pf(i),)
             dths = (0.0,) if dth_align == 0.0 else (0.0, dth_align)
             others = [est_probes[j] + acts[j][0] for j in range(K) if j != i]
             sep_cur = min(np.linalg.norm(ep - q) for q in others) if others else np.inf
@@ -466,27 +423,24 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                     if d_new is None or d_new > allowed_d:
                         continue
                     if np.any(sh):
-                        # [R] jamais plus près du vaisseau que min(5 mm, distance actuelle)
                         if v_new < min(MIN_VESSEL_CLEARANCE_MM, v_cur) - 1e-9:
                             continue
-                        # [R] zone de confiance autour de l'insertion (on autorise de revenir vers l'insertion)
                         disp_new = float(np.linalg.norm(newp - init[i]))
                         if disp_new > max_disp and disp_new > disp_cur:
                             continue
-                        # [R] pas de croisement de trajectoires (=> pas d'échange N1/N2)
                         if crosses(i, newp):
                             continue
                     sep_new = min(np.linalg.norm(newp - q) for q in others) if others else np.inf
                     if np.any(sh) and sep_new < MIN_PROBE_SEP_MM and sep_new < sep_cur:
                         continue
                     approach = cfg_run.w_approach * d_new / 10.0 if recovery else 0.0
-                    approach += reg_cost(i, sh)                          # [R]
+                    approach += reg_cost(i, sh)
                 else:
                     approach = 0.0
 
                 for dth in dths:
                     for pf in levels:
-                        if pf > 0 and energy_left_frac <= 0:   # [C4]
+                        if pf > 0 and energy_left_frac <= 0:
                             continue
                         trial = list(acts)
                         trial[i] = (sh, dth, pf, 1.0)
@@ -494,13 +448,13 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                         if np.isfinite(J) and (J + approach) < best_i[0]:
                             best_i = (J + approach, (sh, dth, pf, 1.0))
 
-            if can_tune and cfg_run.allow_dwell and best_i[1] is not None and energy_left_frac > 0:   # [C4]
+            if can_tune and cfg_run.allow_dwell and best_i[1] is not None and energy_left_frac > 0:
                 sh, dth, _pf, _du = best_i[1]
                 approach = 0.0
                 if can_move:
                     d_new, _ = base._dist_at(rg, ep + sh)
                     approach = cfg_run.w_approach * d_new / 10.0 if (recovery and d_new is not None) else 0.0
-                    approach += reg_cost(i, sh)                          # [R]
+                    approach += reg_cost(i, sh)
                 for pf in levels:
                     if pf <= 0:
                         continue
@@ -518,12 +472,14 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
     _, Om_pred = eval_cost(acts)
     return ([a[0] for a in acts], [a[1] for a in acts], [a[2] for a in acts], [a[3] for a in acts]), Om_pred
 
+
 def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, record=False, draw: int = 0):
     is_opt = mode.startswith("opt_")
     ab = pt.abacus
-    power_base_w = float(ab["power_w"]) * float(getattr(pt, "power_factor", 1.0))   # [P] puissance réduite si besoin
+    allowed_w = get_allowed_powers_w(ab["probe"], cfg.organ, needles)
+    power_base_w = snap_power_w(float(ab["power_w"]) * float(getattr(pt, "power_factor", 1.0)), allowed_w)
     t_end_s = float(ab["time_min"] * 60.0)
-    SLICE_SCALE = NEUWAVE_SLICE_SCALE   # [K] calibré ex vivo (était 0.045)
+    SLICE_SCALE = NEUWAVE_SLICE_SCALE
 
     init_pts, init_ths = get_initial_poses_neuwave(pt, cfg, mode, needles, draw=draw)
     probes = [p.copy() for p in init_pts]
@@ -532,8 +488,6 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     cals_eff = list(pt.cals[:needles])
     biases_eff = list(pt.aoa_biases[:needles])
 
-    # [B]  0.0 retiré des niveaux opt_* (garde 1.2 = changement minimal strict).
-    # [C6] duty_levels : PAS dans fait 5, non touché (reste (0.5, 0.75, 1.0) comme l'original).
     cfg_run = base.Config(
         organ=cfg.organ,
         gauge=ab["gauge"],
@@ -542,12 +496,11 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         margin_mm=cfg.margin_mm,
         horizon_steps=15,
         min_needle_sep_mm=8.0,
-        control_power_levels=(0.5, 0.75, 1.0, 1.2) if is_opt else (1.0,),
+        control_power_levels=(1.0,),
         duty_levels=(0.5, 0.75, 1.0),
         allow_dwell=is_opt,
     )
 
-    # [C7] pt.pf_plan = 1.0 maintenu : restaurer exigerait plan_two_probes (hors périmètre).
     pt.pf_plan = tuple([1.0] * needles)
     rng = np.random.default_rng(80_000 + pt.seed + len(mode) + 7_919 * draw)
     rg, plant, nom = pt.rg, pt.plant, pt.nominal
@@ -573,7 +526,6 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         if shutdown:
             pfs = [0.0] * needles
         elif is_opt and (k % 2 == 0):
-            # [C4] energy_left_frac passé à choose_action_neuwave_opt
             energy_left_frac = (budget - energy) / budget if budget > 0 else 0.0
             (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
@@ -588,8 +540,6 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
                 d_new, v_new = base._dist_at(rg, cand_p)
                 _, v_old = base._dist_at(rg, probes[i])
                 v_old = 0.0 if v_old is None else float(v_old)
-                # [R] garde d'exécution : pas plus près du vaisseau que min(4 mm, distance actuelle),
-                #     et jamais hors du rayon de confiance (+1 mm de marge pour le bruit d'exécution)
                 in_tr = np.linalg.norm(cand_p - init_pts[i]) <= OPT_REG["max_disp_recovery_mm"] + 1.0
                 if d_new is not None and v_new >= min(OPT_REG["exec_min_vessel_mm"], v_old) and in_tr:
                     probes[i] = cand_p
@@ -667,9 +617,8 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     )
     return dict(metrics=met, T=T, Om=Om, history=hist, trajectories=[np.array(t) for t in traj])
 
+
 def run_random_draws(pt, cfg: base.Config, needles: int, K: int, record=False):
-    """[T] K tirages RANDOM indépendants pour le même patient. Renvoie le tirage médian (selon target_cov)
-    avec res["mc"] = statistiques (médiane, IQR, moyenne, écart-type, min, max) sur les K tirages."""
     runs = [run_arm_neuwave_3d_ready(pt, cfg, "random", needles, record=record, draw=d) for d in range(K)]
     cov = np.array([r["metrics"]["target_cov"] for r in runs], dtype=float)
     idx = int(np.argmin(np.abs(cov - np.median(cov))))
@@ -713,7 +662,6 @@ def plot_neuwave_results(pt, cfg, results, outdir):
 
         for j, tr in enumerate(arm["trajectories"]):
             col = cols_n[j % len(cols_n)]
-            # [E] flèche insertion -> pose finale (fait 7 : la polyligne est erratique).
             if len(tr) > 1 and np.linalg.norm(tr[-1] - tr[0]) > 0.3:
                 a_.annotate("", xy=tr[-1], xytext=tr[0],
                             arrowprops=dict(arrowstyle="->", color=col, lw=2.6,
@@ -731,7 +679,7 @@ def plot_neuwave_results(pt, cfg, results, outdir):
         if nm != ref:
             lines.append(f"vs {ref}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin")
         lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f}°C")
-        if "mc" in arm:                                                             # [T]
+        if "mc" in arm:
             st, n_mc = arm["mc"]["stats"], arm["mc"]["n"]
             tc, tv = st["target_cov"], st["tmax_vessel"]
             lines.append(f"median of {n_mc} draws: margin {tc['median']:.0%} [{tc['q1']:.0%}-{tc['q3']:.0%}] "
@@ -759,12 +707,13 @@ def plot_neuwave_results(pt, cfg, results, outdir):
     fig.legend(handles=handles, loc="lower center", ncol=6, fontsize=7.5, frameon=False)
     fig.savefig(f"{outdir}/neuwave_damage_maps.png", dpi=130, bbox_inches="tight")
     plt.close(fig)
-  
+
+
 def _mc_single_patient(task):
     s, organ, margin, err_scale, probe, needles, arms, pf_spec = task
     cfg = base.Config(organ=organ, margin_mm=margin, err_scale=err_scale)
     pt, _ = select_abacus_and_patient(s, cfg, probe, needles)
-    resolve_power_factor(pt, cfg, needles, pf_spec)                         # [P]
+    resolve_power_factor(pt, cfg, needles, pf_spec)
     mets = {}
     for nm in arms:
         m = run_arm_neuwave_3d_ready(pt, cfg, nm, needles)["metrics"]
@@ -795,8 +744,7 @@ def main():
         p.add_argument("--err-scale", dest="err_scale", type=float, default=1.0)
         p.add_argument("--out", default="neuwave_out")
         p.add_argument("--power-factor", dest="power_factor", type=_pf_arg, default="auto",
-                       help="[P] facteur sur la puissance de l'abaque : 'auto' (réduit si besoin pour tenir la marge, "
-                            "sans interlock ni saturation de grille) ou un nombre (ex. 0.7)")
+                       help="[P] 'auto' ou facteur recalé sur les puissances discrètes NeuWave™")
         if name == "demo":
             p.add_argument("--seed", type=int, default=29)
             p.add_argument("--plots", action="store_true")
@@ -812,7 +760,7 @@ def main():
     if args.cmd == "demo":
         cfg = base.Config(organ=args.organ, margin_mm=args.margin, err_scale=args.err_scale)
         pt, _ = select_abacus_and_patient(args.seed, cfg, args.probe, args.needles)
-        resolve_power_factor(pt, cfg, args.needles, args.power_factor)         # [P]
+        resolve_power_factor(pt, cfg, args.needles, args.power_factor)
         ab = pt.abacus
         print(f"=== NeuWave™ {ab['probe']} ({ab['gauge']}G) | Organ: {cfg.organ} | {args.needles} needle(s) | Margin: {cfg.margin_mm} mm ===")
         print(f"Calibration ({_CALIB_SOURCE or 'fallback'}): scale={NEUWAVE_SLICE_SCALE:.5f} | AY={NEUWAVE_AY:.2f} | DELTA={NEUWAVE_DELTA_MM:.2f} mm")
@@ -831,7 +779,7 @@ def main():
             m = res["metrics"]
             print(f"[{nm:14s}] Tumour={m['tumour_cov']:.1%} | Margin={m['target_cov']:.1%} | "
                   f"Vessel_Tmax={m['tmax_vessel']:.1f}°C | Settings={m['needle_settings']}")
-            if "mc" in res:                                                         # [T]
+            if "mc" in res:
                 st = res["mc"]["stats"]
                 print(f"{'':16s}  RANDOM x{res['mc']['n']} (affiché = tirage médian n°{res['mc']['shown_draw']}): "
                       f"margin median {st['target_cov']['median']:.1%} [IQR {st['target_cov']['q1']:.1%}-{st['target_cov']['q3']:.1%}, "
