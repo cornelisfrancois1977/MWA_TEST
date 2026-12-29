@@ -2,6 +2,27 @@
 """
 MWA_NEUWAVE - Simulateur MWA spécifique aux abaques NeuWave™ (15G / 17G uniquement)
 Modes : fixed (témoin abaque), random (contraint par abaque), opt_placement, opt_params, opt_both
+
+Corrections appliquées :
+  [B]  control_power_levels : verrouillé sur (1.0,) pour respecter les puissances discrètes NeuWave™.
+  [C1] MIN_VESSEL_CLEARANCE_MM = 2.0  (restauré depuis mwa_test.py).
+  [C2] allowed_d = max(margin_mm, cur_d)  (restauré).
+  [C3] rotation ±30°  (restauré).
+  [C4] energy_left_frac passé à choose_action_neuwave_opt, gate sur pf > 0.
+  [C5] hold_pf(i) restauré.
+  [E]  plot : flèche insertion -> pose finale.
+  [R]  anti-permutation / anti-dérive des aiguilles opt_placement / opt_both (voir OPT_REG).
+  [S]  plancher de couverture de la marge (opt_*).
+  [T]  RANDOM : K tirages indépendants (--random-draws, défaut 20).
+  [D]  abaques NeuWave™ (15G / 17G).
+  [K]  calibration ex vivo (données ex vivo ; consulter l'IFU spécifique de la sonde).
+  [I]  plan de coupe TRANSVERSAL : motif d'antenne ISOTROPE (AY = AX).
+  [P]  puissance verrouillée sur les valeurs discrètes de l'abaque NeuWave™ ; --power-factor {auto|x}
+       est recalé (snapped) vers la puissance autorisée la plus proche.
+  [Q]  puissance strictement constante (duty_levels=(1.0,), allow_dwell=False partout) ;
+       titration du temps uniquement sur OPT_* (arrêt anticipé possible dans la limite du chart).
+  [W]  FIXED et RANDOM sans coupure anticipée sur débordement hors cible (protocole complet
+       chart conservé ; indicateur séparé interlock_would_trigger).
 """
 from __future__ import annotations
 import argparse, json, os, warnings
@@ -61,6 +82,7 @@ OPT_REG = dict(
     floor_ramp=(0.4, 0.9),
     lam_T=1.0,
     exec_min_vessel_mm=4.0,
+    stop_cov_target=0.995,
 )
 
 
@@ -191,7 +213,7 @@ def choose_power_factor(pt, cfg: base.Config, needles: int, cov_floor: float = P
         pt.power_factor = f
         r = run_arm_neuwave_3d_ready(pt, cfg, "fixed", needles)
         m = r["metrics"]
-        ok = (not m["shutdown"]) and (not _touches_border(r["Om"]))
+        ok = (not m["interlock_would_trigger"]) and (not _touches_border(r["Om"]))
         trials.append((f, float(m["target_cov"]), float(m["healthy_dmg"]), ok))
     feas = [t for t in trials if t[3]]
     good = [t for t in feas if t[1] >= cov_floor]
@@ -324,7 +346,8 @@ def get_initial_poses_neuwave(pt, cfg: base.Config, mode: str, needles: int, dra
 
 
 def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
-                              pf_prev, duty_prev, mode, energy_left_frac=1.0, init_pts=None, t_now_s=0.0):
+                              pf_prev, duty_prev, mode, energy_left_frac=1.0,
+                              init_pts=None, t_now_s=0.0, stopped_early=False):
     rg, nom = pt.rg, pt.nominal
     K = len(est_probes)
     can_move = mode in ("opt_placement", "opt_both")
@@ -337,23 +360,18 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
     owner = np.argmin([np.hypot(base.X - p[0], base.Y - p[1]) for p in est_probes], axis=0)
 
     def hold_pf(i):
-        return float(pt.pf_plan[i]) if energy_left_frac > 0 else 0.0
+        if stopped_early or energy_left_frac <= 0:
+            return 0.0
+        return float(pt.pf_plan[i])
 
-    acts = []
-    for i in range(K):
-        if not can_tune:
-            acts.append((np.zeros(2), 0.0, hold_pf(i), 1.0))
-        else:
-            acts.append((np.zeros(2), 0.0,
-                         float(pf_prev[i]) if energy_left_frac > 0 else 0.0,
-                         float(duty_prev[i])))
+    acts = [(np.zeros(2), 0.0, hold_pf(i), 1.0) for i in range(K)]
 
     def eval_cost(a_):
         pr = [est_probes[i] + a_[i][0] for i in range(K)]
         th = [est_thetas[i] + a_[i][1] for i in range(K)]
         pw = [cfg_run.power_w * a_[i][2] for i in range(K)]
-        du = [a_[i][3] for i in range(K)]
-        e_frac = sum(v[2] * v[3] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
+        du = [1.0 for _ in range(K)]
+        e_frac = sum(v[2] for v in a_) * cfg_run.horizon_steps * base.DT / (K * cfg_run.t_end_s)
         T, Om = base.advance_multi(MT, MOm, nom, pr, th, pw, cfg_run.horizon_steps, gain, du, int(cfg_run.stage_s / base.DT))
         J = base._cost(T, Om, rg, cfg_run, e_frac)
         Tv = float(T[rg.vessel_ring].max())
@@ -384,6 +402,9 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
         return any(_seg_intersect(init[i], newp, init[j], est_probes[j] + acts[j][0])
                    for j in range(K) if j != i)
 
+    cov_now = float((MOm[rg.target_eval] >= 1.0).mean()) if rg.target_eval.any() else 1.0
+    stop_now = stopped_early or (can_tune and cov_now >= OPT_REG["stop_cov_target"] and t_now_s >= 0.4 * cfg_run.t_end_s)
+
     for _ in range(cfg_run.coord_sweeps):
         for i in range(K):
             ep = est_probes[i]
@@ -410,7 +431,13 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                         dth_align = float(np.clip(((tgt - est_thetas[i] + 90) % 180) - 90, -30, 30))
                 shifts += [np.array(v) for v in ([1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5])]
 
-            levels = tuple(cfg_run.control_power_levels) if can_tune else (hold_pf(i),)
+            if stop_now or energy_left_frac <= 0:
+                levels = (0.0,)
+            elif can_tune:
+                levels = (0.0, 1.0)
+            else:
+                levels = (hold_pf(i),)
+
             dths = (0.0,) if dth_align == 0.0 else (0.0, dth_align)
             others = [est_probes[j] + acts[j][0] for j in range(K) if j != i]
             sep_cur = min(np.linalg.norm(ep - q) for q in others) if others else np.inf
@@ -448,25 +475,6 @@ def choose_action_neuwave_opt(MT, MOm, est_probes, est_thetas, gain, pt, cfg_run
                         if np.isfinite(J) and (J + approach) < best_i[0]:
                             best_i = (J + approach, (sh, dth, pf, 1.0))
 
-            if can_tune and cfg_run.allow_dwell and best_i[1] is not None and energy_left_frac > 0:
-                sh, dth, _pf, _du = best_i[1]
-                approach = 0.0
-                if can_move:
-                    d_new, _ = base._dist_at(rg, ep + sh)
-                    approach = cfg_run.w_approach * d_new / 10.0 if (recovery and d_new is not None) else 0.0
-                    approach += reg_cost(i, sh)
-                for pf in levels:
-                    if pf <= 0:
-                        continue
-                    for du in cfg_run.duty_levels:
-                        if du >= 1.0:
-                            continue
-                        trial = list(acts)
-                        trial[i] = (sh, dth, pf, du)
-                        J, _ = eval_cost(trial)
-                        if np.isfinite(J) and (J + approach) < best_i[0]:
-                            best_i = (J + approach, (sh, dth, pf, du))
-
             acts[i] = best_i[1]
 
     _, Om_pred = eval_cost(acts)
@@ -497,8 +505,8 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         horizon_steps=15,
         min_needle_sep_mm=8.0,
         control_power_levels=(1.0,),
-        duty_levels=(0.5, 0.75, 1.0),
-        allow_dwell=is_opt,
+        duty_levels=(1.0,),
+        allow_dwell=False,
     )
 
     pt.pf_plan = tuple([1.0] * needles)
@@ -510,7 +518,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     T, Om = np.full((base.N, base.N), base.T_B), np.zeros((base.N, base.N))
     MT, MOm, gain = T.copy(), Om.copy(), 1.0
 
-    energy, shutdown = 0.0, False
+    energy, interlock_would_trigger, stopped_early = 0.0, False, False
     budget = power_base_w * sum(cals_eff) * t_end_s
     tmax = dict(vessel=base.T_B, healthy=base.T_B, domain=base.T_B)
     hist, traj = [], [[p.copy()] for p in probes]
@@ -519,20 +527,26 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
     for k in range(n_stages):
         shifts, dths = [np.zeros(2) for _ in range(needles)], [0.0] * needles
-        pfs, duties, Om_pred = list(pf_prev), list(duty_prev), None
+        pfs, duties, Om_pred = list(pf_prev), [1.0] * needles, None
         est_probes = [probes[i] + rng.normal(0, cfg_run.pos_sigma_mm, 2) for i in range(needles)]
         est_thetas = [theta_cmd[i] + biases_eff[i] + rng.normal(0, cfg_run.theta_sigma_deg) for i in range(needles)]
 
-        if shutdown:
-            pfs = [0.0] * needles
-        elif is_opt and (k % 2 == 0):
+        if is_opt and (k % 2 == 0):
             energy_left_frac = (budget - energy) / budget if budget > 0 else 0.0
-            (shifts, dths, pfs, duties), Om_pred = choose_action_neuwave_opt(
+            (shifts, dths, pfs, _), Om_pred = choose_action_neuwave_opt(
                 MT, MOm, est_probes, est_thetas, gain, pt, cfg_run,
                 pf_prev, duty_prev, mode, energy_left_frac, init_pts=init_pts,
-                t_now_s=k * cfg_run.stage_s
+                t_now_s=k * cfg_run.stage_s, stopped_early=stopped_early
             )
-            pf_prev, duty_prev = list(pfs), list(duties)
+            if mode in ("opt_params", "opt_both") and all(p == 0.0 for p in pfs) and k >= int(0.4 * n_stages):
+                stopped_early = True
+            pf_prev = list(pfs)
+        elif not is_opt:
+            pfs = [1.0] * needles
+        else:
+            pfs = [0.0 if stopped_early else pf_prev[i] for i in range(needles)]
+
+        duties = [1.0] * needles
 
         for i in range(needles):
             if np.any(shifts[i]):
@@ -551,7 +565,6 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
         P_true_gen = [power_base_w * cals_eff[i] * pfs[i] for i in range(needles)]
         P_true_2d = [p * SLICE_SCALE for p in P_true_gen]
         pats = base.stage_patterns(probes, theta_act, P_true_2d, duties, n_stage)
-        n_on = [int(round(d * n_stage)) for d in duties]
         dOm_th, Tm = np.zeros((base.N, base.N)), None
         for jj in range(n_stage):
             T, Om = base.step(T, Om, plant, pats[jj], 1.0)
@@ -563,10 +576,10 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
         for i in range(needles):
             if P_true_gen[i] > 0:
-                dt_on = n_on[i] * base.DT
+                dt_on = cfg_run.stage_s
                 t_needle[i] += dt_on
                 e_needle[i] += P_true_gen[i] * dt_on
-        energy += sum(P_true_gen[i] * n_on[i] * base.DT for i in range(needles))
+        energy += sum(P_true_gen[i] * cfg_run.stage_s for i in range(needles))
         Om_th = MOm + dOm_th
 
         rec = dict(stage=k, probes=[p.copy() for p in probes], power_fracs=list(pfs), duties=list(duties), energy_J=energy)
@@ -586,9 +599,9 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
             MOm = Om_th
             MT = Tm
 
-        if Om_th[rg.nontarget].max() > cfg_run.interlock_om and not shutdown:
-            shutdown = True
-            rec["interlock"] = True
+        if Om_th[rg.nontarget].max() > cfg_run.interlock_om and not interlock_would_trigger:
+            interlock_would_trigger = True
+            rec["interlock_would_trigger"] = True
         b_ = base.ablation_barycenter(Om)
         rec["bary_xy"] = None if b_ is None else b_.copy()
         hist.append(rec)
@@ -597,7 +610,7 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
 
     needle_settings = []
     for i in range(needles):
-        w_eff = (e_needle[i] / t_needle[i]) if t_needle[i] > 0 else 0.0
+        w_eff = power_base_w if t_needle[i] > 0 else 0.0
         needle_settings.append(dict(
             needle=i + 1,
             power_W=round(w_eff, 1),
@@ -609,7 +622,10 @@ def run_arm_neuwave_3d_ready(pt, cfg: base.Config, mode: str, needles: int, reco
     met.update(
         rf_energy_J=energy, budget_J=budget, tmax_vessel=float(tmax["vessel"]),
         tmax_healthy=float(tmax["healthy"]), tmax_domain=float(tmax["domain"]),
-        max_om_domain=float(Om.max()), shutdown=shutdown,
+        max_om_domain=float(Om.max()),
+        shutdown=False,
+        interlock_would_trigger=interlock_would_trigger,
+        stopped_early=stopped_early,
         bary_offset_mm=base.bary_offset(Om, rg),
         bary_offset_target_mm=base.bary_offset(Om, rg, ref="target"),
         shift_mm_total=path_mm, angle_change_deg_total=ang_deg,
@@ -679,6 +695,8 @@ def plot_neuwave_results(pt, cfg, results, outdir):
         if nm != ref:
             lines.append(f"vs {ref}: {100 * (m['target_cov'] - mr['target_cov']):+.0f} pts margin")
         lines.append(f"healthy dmg {m['healthy_dmg']:.2f} | vessel Tmax {m['tmax_vessel']:.0f}°C")
+        if m.get("interlock_would_trigger"):
+            lines.append("interlock would trigger (not cut)")
         if "mc" in arm:
             st, n_mc = arm["mc"]["stats"], arm["mc"]["n"]
             tc, tv = st["target_cov"], st["tmax_vessel"]
