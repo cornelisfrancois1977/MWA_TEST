@@ -63,6 +63,7 @@ on:
 jobs:
   prepare-matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     outputs:
       needles_list: ${{ steps.set-matrix.outputs.needles_list }}
     steps:
@@ -77,6 +78,7 @@ jobs:
   run-neuwave:
     needs: prepare-matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

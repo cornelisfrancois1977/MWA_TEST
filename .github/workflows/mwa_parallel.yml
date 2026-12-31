@@ -46,6 +46,7 @@ concurrency:
 jobs:
   mwa-parallel-run:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository

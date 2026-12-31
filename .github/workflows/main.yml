@@ -50,6 +50,7 @@ env:
 jobs:
   smoke-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         python-version: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["3.11"]' || '["3.10","3.11","3.12"]') }}
